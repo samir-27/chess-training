@@ -6,8 +6,12 @@
  */
 
 import { Chess } from 'chess.js';
-import { StockfishEngine, StockfishPool, STOCKFISH_SEARCH } from './stockfishEngine.js';
+import { StockfishPool, STOCKFISH_SEARCH, normalizeSearchOptions, getOptimalPoolSize } from './stockfishEngine.js';
 import { isOpeningBookMove } from './openingBookService.js';
+import { analyzeOpeningPhase } from './openingAnalysisService.js';
+import { analyzeTacticalMotifs } from './tacticalMotifService.js';
+import { analyzeGamePhases } from './phaseAnalysisService.js';
+import { selectCriticalMoments } from './criticalMomentsService.js';
 
 // Move Classification Types
 export const Classification = {
@@ -238,7 +242,7 @@ function findHangingPieces(chess, color) {
 /**
  * Minimax local search returning top 3 engine lines
  */
-export function findBestMove(chess, depth = 2) {
+export function findBestMove(chess, depth = 2, multiPv = 3) {
   const isWhite = chess.turn() === 'w';
   const moves = chess.moves({ verbose: true });
 
@@ -265,7 +269,8 @@ export function findBestMove(chess, depth = 2) {
     scoredMoves.sort((a, b) => a.score - b.score);
   }
 
-  const topMoves = scoredMoves.slice(0, 3);
+  const clampedMultiPv = Math.max(1, Math.min(3, Number(multiPv) || 3));
+  const topMoves = scoredMoves.slice(0, clampedMultiPv);
   const lines = topMoves.map((item, idx) => ({
     id: idx + 1,
     cp: item.score,
@@ -349,8 +354,12 @@ export function normalizeEvaluationToWhiteCp(evaluation) {
   if (isMate) {
     const rawMate = evaluation.type === 'mate' ? evaluation.value : evaluation.mate;
     if (rawMate === 0) {
-      if (evaluation.whiteCp !== undefined && evaluation.whiteCp !== null) return evaluation.whiteCp;
-      return evaluation.turn === 'w' ? -10000 : 10000;
+      if (evaluation.whiteCp !== undefined && evaluation.whiteCp !== null) {
+        return Math.max(-10000, Math.min(10000, Number(evaluation.whiteCp)));
+      }
+      if (evaluation.turn === 'w') return -10000;
+      if (evaluation.turn === 'b') return 10000;
+      return 0;
     }
     if (rawMate > 0) {
       // White has forced mate in `rawMate` moves (shorter mate = higher score)
@@ -391,8 +400,15 @@ export function getExpectedPoints(evaluation, options = {}) {
   if (isMate) {
     const mateVal = evaluation?.type === 'mate' ? evaluation.value : evaluation.mate;
     if (mateVal === 0) {
-      // Mate on the board
-      const whiteWon = evaluation.whiteCp !== undefined ? evaluation.whiteCp > 0 : evaluation.turn === 'b';
+      // Mate on the board: whiteCp is authoritative if provided, otherwise infer from turn
+      let whiteWon;
+      if (evaluation.whiteCp !== undefined && evaluation.whiteCp !== null) {
+        whiteWon = Number(evaluation.whiteCp) > 0;
+      } else if (evaluation.turn === 'w' || evaluation.turn === 'b') {
+        whiteWon = evaluation.turn === 'b';
+      } else {
+        return 0.5;
+      }
       return (isWhite ? whiteWon : !whiteWon) ? 1.0 : 0.0;
     }
     const whiteWinning = mateVal > 0;
@@ -590,7 +606,7 @@ export function isBrilliantSacrifice({
   mateScore,
   pointLoss = 0,
   isTopChoice = false,
-  secondBestLine = null
+  secondBestLine: _secondBestLine = null
 }) {
   // Must be top choice or virtually zero expected point loss
   if (!isTopChoice && pointLoss > 0.015) return false;
@@ -636,13 +652,28 @@ export function isBrilliantSacrifice({
     return false;
   }
 
-  // Reject if the move captured equal or higher material without leaving another piece unsafe
+  // Reject if the move captured equal, higher, or near-equal material (e.g. BxN, NxB, RxR, QxQ)
+  // without leaving another piece sacrificed
   if (playedMove.captured) {
     const capturedVal = PIECE_VALUES[playedMove.captured] || 0;
     const movedVal = PIECE_VALUES[playedMove.piece] || 0;
-    if (capturedVal >= movedVal) {
+    if (capturedVal >= movedVal - 50) {
       const otherUnsafe = unsafeAfter.filter((p) => p.square !== playedMove.to);
       if (otherUnsafe.length === 0) return false;
+    }
+  }
+
+  // Reject temporary material imbalances / counter-attacks where an opponent piece of equal
+  // or higher value is simultaneously hanging (without check), so no true sacrifice is offered
+  if (!chessAfter.isCheck()) {
+    const oppColor = isWhite ? 'b' : 'w';
+    const oppUnsafe = getUnsafePieces(chessAfter, oppColor);
+    if (oppUnsafe.length > 0) {
+      const maxSacrificedVal = Math.max(...unsafeAfter.map((p) => PIECE_VALUES[p.type] || 0));
+      const maxOppHangingVal = Math.max(...oppUnsafe.map((p) => PIECE_VALUES[p.type] || 0));
+      if (maxOppHangingVal >= maxSacrificedVal) {
+        return false;
+      }
     }
   }
 
@@ -727,13 +758,28 @@ export function pointLossClassify({
   currMate,
   isWhite,
   playedSan,
-  bestSan
+  bestSan,
+  isStalemate = false
 }) {
   const moverSign = isWhite ? 1 : -1;
-  const prevMoverScore = prevMate !== null ? (prevMate * moverSign * 10000) : (prevCp * moverSign);
-  const currMoverScore = currMate !== null ? (currMate * moverSign * 10000) : (currCp * moverSign);
+  const prevMoverScore = prevMate !== null
+    ? (prevMate === 0 ? (prevCp * moverSign) : (prevMate * moverSign * 10000))
+    : (prevCp * moverSign);
+  const currMoverScore = currMate !== null
+    ? (currMate === 0 ? (currCp * moverSign) : (currMate * moverSign * 10000))
+    : (currCp * moverSign);
   const prevMoverMate = prevMate !== null ? prevMate * moverSign : null;
   const currMoverMate = currMate !== null ? currMate * moverSign : null;
+
+  // 0. Terminal checkmate on the board (mate === 0)
+  if (currMate === 0) {
+    if (currMoverScore > 0) {
+      return { classification: Classification.BEST, explanation: `Best move (${playedSan})! Delivers checkmate.` };
+    }
+    if (currMoverScore < 0) {
+      return { classification: Classification.BLUNDER, explanation: `Blunder (${playedSan})! Allows immediate checkmate. Best was ${bestSan}.` };
+    }
+  }
 
   // 1. Mover had forced mate
   if (prevMoverMate !== null && prevMoverMate > 0) {
@@ -754,6 +800,9 @@ export function pointLossClassify({
     // 1B. Threw away forced mate
     if (currMoverMate !== null && currMoverMate < 0) {
       return { classification: Classification.BLUNDER, explanation: `Blunder (${playedSan})! Walked into checkmate in ${Math.abs(currMoverMate)}. Best was ${bestSan}.` };
+    }
+    if (isStalemate) {
+      return { classification: Classification.MISS, explanation: `Missed win (${playedSan}). Stalemated the opponent and threw away a forced checkmate. Best was ${bestSan}.` };
     }
     // Resulted in centipawns: did mover miss the win?
     if (currMoverScore < 200) {
@@ -780,10 +829,26 @@ export function pointLossClassify({
 
   // 3. Expected point loss calculation (centipawn to centipawn, or opponent had mate)
   const pointLoss = getExpectedPointsLoss(
-    { type: prevMate !== null ? 'mate' : 'centipawn', value: prevMate ?? prevCp },
-    { type: currMate !== null ? 'mate' : 'centipawn', value: currMate ?? currCp },
+    { type: prevMate !== null ? 'mate' : 'centipawn', value: prevMate ?? prevCp, whiteCp: prevCp },
+    { type: currMate !== null ? 'mate' : 'centipawn', value: currMate ?? currCp, whiteCp: currCp },
     isWhite ? 'w' : 'b'
   );
+
+  // Stalemate from a winning position vs. objectively drawn/defensive position
+  if (isStalemate) {
+    if (prevMoverScore >= 250 && pointLoss >= 0.15) {
+      return {
+        classification: Classification.MISS,
+        explanation: `Missed win (${playedSan}). Stalemated the opponent and threw away a winning advantage (+${(prevMoverScore / 100).toFixed(1)} to 0.0). Best was ${bestSan}.`
+      };
+    }
+    if (pointLoss < 0.010) {
+      return {
+        classification: Classification.BEST,
+        explanation: `Best move (${playedSan}). Secures a stalemate draw.`
+      };
+    }
+  }
 
   // Check for Missed Win: mover had decisive winning advantage (>= +250 cp), but threw it away (< +75 cp)
   if (prevMoverScore >= 250 && currMoverScore < 75 && pointLoss >= 0.15) {
@@ -815,14 +880,14 @@ export function pointLossClassify({
 export function classifyMove({
   movePlayed,
   bestMove,
-  winChanceBest,
-  winChancePlayed,
+  winChanceBest: _winChanceBest,
+  winChancePlayed: _winChancePlayed,
   scoreBest,
   scorePlayed,
   mateBest = null,
   matePlayed = null,
   secondBestLine = null,
-  cpLoss = 0,
+  cpLoss: _cpLoss = 0,
   isWhite,
   plyIndex,
   chessBefore
@@ -843,7 +908,26 @@ export function classifyMove({
     };
   }
 
-  // 2. Theoretical Opening Book Move (first 24 plies)
+  // Simulate position after move for tactical / safety checks
+  let chessAfter = null;
+  if (chessBefore) {
+    try {
+      chessAfter = new Chess(chessBefore.fen());
+      chessAfter.move(movePlayed);
+    } catch {
+      // Ignore move if invalid
+    }
+  }
+
+  // 2. Short-circuit checkmate delivered as Best (checkmate takes precedence over opening book)
+  if (chessAfter?.isCheckmate()) {
+    return {
+      classification: Classification.BEST,
+      explanation: `Best move (${playedSan})! Delivers checkmate.`
+    };
+  }
+
+  // 3. Theoretical Opening Book Move (first 24 plies)
   if (plyIndex <= 24 && chessBefore) {
     const bookInfo = isOpeningBookMove(chessBefore, movePlayed, plyIndex);
     if (bookInfo) {
@@ -857,36 +941,22 @@ export function classifyMove({
     }
   }
 
-  // Simulate position after move for tactical / safety checks
-  let chessAfter = null;
-  if (chessBefore) {
-    try {
-      chessAfter = new Chess(chessBefore.fen());
-      chessAfter.move(movePlayed);
-    } catch {}
-  }
-
-  // 3. Short-circuit checkmate delivered as Best
-  if (chessAfter?.isCheckmate()) {
-    return {
-      classification: Classification.BEST,
-      explanation: `Best move (${playedSan})! Delivers checkmate.`
-    };
-  }
-
   const moverScore = scorePlayed * moverSign;
   const isMoverMate = matePlayed !== null;
   const mateScore = isMoverMate ? (matePlayed * moverSign) : null;
 
   const pointLoss = getExpectedPointsLoss(
-    { type: mateBest !== null ? 'mate' : 'centipawn', value: mateBest ?? scoreBest },
-    { type: matePlayed !== null ? 'mate' : 'centipawn', value: matePlayed ?? scorePlayed },
+    { type: mateBest !== null ? 'mate' : 'centipawn', value: mateBest ?? scoreBest, whiteCp: scoreBest },
+    { type: matePlayed !== null ? 'mate' : 'centipawn', value: matePlayed ?? scorePlayed, whiteCp: scorePlayed },
     moverColor
   );
+
+  const isStalemate = Boolean(chessAfter?.isStalemate());
 
   // 4. Brilliant Move Check (genuine sacrifice maintaining advantage)
   if (
     chessAfter &&
+    !isStalemate &&
     isBrilliantSacrifice({
       chessBefore,
       chessAfter,
@@ -910,6 +980,7 @@ export function classifyMove({
   if (
     isTopChoice &&
     chessAfter &&
+    !isStalemate &&
     isGreatMove({
       chessBefore,
       chessAfter,
@@ -945,7 +1016,8 @@ export function classifyMove({
     currMate: matePlayed,
     isWhite,
     playedSan,
-    bestSan
+    bestSan,
+    isStalemate
   });
 }
 
@@ -1018,14 +1090,83 @@ export function createAnalysisPreview(pgnText) {
 }
 
 /**
- * Analyzes each distinct position with one consistent local Stockfish search configuration.
+ * Selects genuinely critical positions for selective Pass 2 adaptive deepening.
+ * Avoids deepening every position on minor evaluation fluctuations.
+ */
+export function selectCriticalPositionsForDeepening(analyzedPositions, { maxDeepPositions = 8 } = {}) {
+  if (!Array.isArray(analyzedPositions) || analyzedPositions.length <= 1) return [];
+
+  const candidates = [];
+
+  for (let i = 1; i < analyzedPositions.length; i++) {
+    const pos = analyzedPositions[i];
+    const prev = analyzedPositions[i - 1];
+    if (!pos || !prev || pos.isBook || pos.mate === 0 || pos.score === null) continue;
+
+    const reasons = [];
+    let priority = 0;
+
+    // 1. Missed win or missed forced mate
+    if (pos.classification === Classification.MISS || pos.missedTactic) {
+      reasons.push('missed_win');
+      priority = Math.max(priority, 100);
+    }
+
+    // 2. Potential brilliant sacrifice or hanging-piece tactical verification
+    const hasSacrificeCandidate =
+      pos.classification === Classification.BRILLIANT ||
+      (Array.isArray(pos.hangingPieces) && pos.hangingPieces.length > 0 && (pos.cpLossRaw ?? 0) <= 45);
+    if (hasSacrificeCandidate) {
+      reasons.push('sacrifice_verification');
+      priority = Math.max(priority, 90);
+    }
+
+    // 3. Major tactical turning point in a non-blowout position
+    const cpLoss = Number(pos.cpLossRaw ?? pos.cpLoss ?? 0);
+    const winLoss = Number(pos.winLoss ?? 0);
+    const beforeAbs = Math.abs(Number(pos.scoreBefore ?? 0));
+    if ((cpLoss >= 120 || winLoss >= 12) && beforeAbs < 600) {
+      reasons.push('tactical_turning_point');
+      priority = Math.max(priority, 70);
+    }
+
+    // 4. Close MultiPV tactical gap where a mistake/inaccuracy occurred
+    const lines = prev.lines || [];
+    if (lines.length >= 2 && cpLoss >= 50 && beforeAbs < 500) {
+      const gap = Math.abs(Number(lines[0].cp ?? 0) - Number(lines[1].cp ?? 0));
+      if (gap <= 50) {
+        reasons.push('close_multipv_gap');
+        priority = Math.max(priority, 55);
+      }
+    }
+
+    if (reasons.length > 0) {
+      candidates.push({ ply: pos.ply, reasons, priority });
+    }
+  }
+
+  return candidates
+    .sort((a, b) => b.priority - a.priority || a.ply - b.ply)
+    .slice(0, Math.max(0, maxDeepPositions));
+}
+
+/**
+ * Analyzes each distinct position with local Stockfish (Pass 1) and selective
+ * Pass 2 adaptive deepening on genuinely critical positions.
  */
 export async function analyzePgnGame(pgnText, onProgress = null, {
   signal,
   depth = STOCKFISH_SEARCH.depth,
+  deepDepth = STOCKFISH_SEARCH.deepDepth,
   threads = STOCKFISH_SEARCH.threads,
   hashMb = STOCKFISH_SEARCH.hashMb,
-  multiPv = STOCKFISH_SEARCH.defaultMultiPv || 2
+  multiPv = STOCKFISH_SEARCH.defaultMultiPv,
+  timeLimitMs = null,
+  adaptiveDeepening = true,
+  maxDeepPositions = 6,
+  skipBookSearch = false,
+  poolSize = null,
+  enginePool = null
 } = {}) {
   const chess = new Chess();
 
@@ -1042,33 +1183,55 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
     throw new Error('PGN contains no moves.');
   }
 
+  const searchOpts = normalizeSearchOptions({ depth, multiPv, timeLimitMs });
+  const normalizedDeepOpts = normalizeSearchOptions({ depth: deepDepth, multiPv: searchOpts.multiPv, timeLimitMs });
+  const targetDeepDepth = Math.max(searchOpts.depth, normalizedDeepOpts.depth);
+  const enableAdaptive = Boolean(adaptiveDeepening) && targetDeepDepth > searchOpts.depth;
+
   const startFen = headers.SetUp === '1' && headers.FEN ? headers.FEN : undefined;
   const analysisEngine = new Chess(startFen);
   const analyzedPositions = [];
   let whiteCpLossSum = 0;
   let blackCpLossSum = 0;
-  const poolSize = 1;
+  const resolvedPoolSize = enginePool
+    ? Math.max(1, enginePool.size || 1)
+    : Math.max(1, Number(poolSize) || (typeof Worker === 'function' ? getOptimalPoolSize() : 1));
   const safeHash = Math.min(32, Math.max(1, Number(hashMb) || 16));
-  const engine = typeof Worker === 'function'
-    ? new StockfishPool({ depth, threads: 1, hashMb: safeHash, multiPv, size: poolSize })
-    : null;
+  const engine = enginePool || (typeof Worker === 'function'
+    ? new StockfishPool({ depth: searchOpts.depth, threads: Number(threads) || 1, hashMb: safeHash, multiPv: searchOpts.multiPv, size: resolvedPoolSize })
+    : null);
   const sourceName = engine ? 'Stockfish' : 'deterministic local minimax fallback';
   const positionCache = new Map();
   const preview = createAnalysisPreview(pgnText);
 
-  const evaluateFen = (fen) => {
+  const evaluateFen = (fen, evalOverrides = {}) => {
     if (signal?.aborted) return Promise.reject(new DOMException('Analysis was cancelled.', 'AbortError'));
-    if (positionCache.has(fen)) return positionCache.get(fen);
+    const evalOpts = normalizeSearchOptions(evalOverrides, searchOpts);
+    const cacheKey = `${fen}|d=${evalOpts.depth}|pv=${evalOpts.multiPv}|t=${evalOpts.timeLimitMs || 0}`;
+    if (positionCache.has(cacheKey)) return positionCache.get(cacheKey);
 
     const promise = (async () => {
       const position = new Chess(fen);
       let result;
       if (position.isGameOver()) {
-        const whiteCp = position.isCheckmate() ? (position.turn() === 'w' ? -10000 : 10000) : 0;
-        result = { source: engine ? 'stockfish-local' : 'local-minimax', whiteCp, mate: position.isCheckmate() ? 0 : null, depth: 0, nodes: 0, bestMoveUci: null, lines: [] };
+        const isCheckmate = position.isCheckmate();
+        const isStalemate = position.isStalemate();
+        const whiteCp = isCheckmate ? (position.turn() === 'w' ? -10000 : 10000) : 0;
+        result = {
+          source: engine ? 'stockfish-local' : 'local-minimax',
+          whiteCp,
+          mate: isCheckmate ? 0 : null,
+          isStalemate,
+          isDraw: !isCheckmate,
+          turn: position.turn(),
+          depth: 0,
+          nodes: 0,
+          bestMoveUci: null,
+          lines: []
+        };
       } else {
         if (engine) {
-          const uciResult = await engine.analyze(fen, signal);
+          const uciResult = await engine.analyze(fen, signal, null, evalOpts);
           const bestMoveUci = uciResult.bestMoveUci;
           const bestMove = bestMoveUci ? position.moves({ verbose: true }).find((move) =>
             move.from === bestMoveUci.slice(0, 2) &&
@@ -1116,10 +1279,10 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
             result = {
               ...uciResult,
               bestMove,
-              lines
+              lines: lines.slice(0, evalOpts.multiPv)
             };
           } else {
-            const search = findBestMove(position, 2);
+            const search = findBestMove(position, 2, evalOpts.multiPv);
             const bestMoveUci = search.bestMove
               ? `${search.bestMove.from}${search.bestMove.to}${search.bestMove.promotion || ''}`
               : null;
@@ -1145,12 +1308,57 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
       return result;
     })();
 
-    positionCache.set(fen, promise);
+    positionCache.set(cacheKey, promise);
     return promise;
   };
 
+  // Pre-compute per-ply FENs and book flags so interior book plies can skip redundant searches
+  // and multi-worker browser pools can pre-warm upcoming non-book positions safely.
+  const plyMeta = [];
+  {
+    const scanChess = new Chess(startFen);
+    for (let i = 0; i < history.length; i++) {
+      const fenBefore = scanChess.fen();
+      const beforeSnapshot = new Chess(fenBefore);
+      const executed = scanChess.move(history[i]);
+      const fenAfter = scanChess.fen();
+      const isBook = i < 24 && Boolean(isOpeningBookMove(beforeSnapshot, executed, i + 1));
+      plyMeta.push({ fenBefore, fenAfter, executed, isBook });
+    }
+  }
+
+  const isInteriorBookPly = (idx) =>
+    Boolean(skipBookSearch) &&
+    idx >= 0 &&
+    idx < plyMeta.length - 1 &&
+    plyMeta[idx].isBook &&
+    plyMeta[idx + 1].isBook;
+
+  const scheduleLookahead = (fromIndex) => {
+    if (resolvedPoolSize <= 1) return;
+    let scheduled = 0;
+    for (let j = fromIndex + 1; j < plyMeta.length && scheduled < resolvedPoolSize; j++) {
+      if (!isInteriorBookPly(j)) {
+        evaluateFen(plyMeta[j].fenAfter).catch(() => {});
+        scheduled++;
+      }
+    }
+  };
+
   try {
-    let currentEval = await evaluateFen(analysisEngine.fen());
+    const startIsBook = Boolean(skipBookSearch) && plyMeta.length > 0 && plyMeta[0].isBook;
+    let currentEval = startIsBook
+      ? {
+          source: engine ? 'stockfish-book-skip' : 'local-minimax-book-skip',
+          whiteCp: 25,
+          mate: null,
+          depth: 0,
+          nodes: 0,
+          bestMove: plyMeta[0].executed,
+          bestMoveUci: `${plyMeta[0].executed.from}${plyMeta[0].executed.to}${plyMeta[0].executed.promotion || ''}`,
+          lines: []
+        }
+      : await evaluateFen(analysisEngine.fen());
     analyzedPositions.push({
       ply: 0,
       fen: analysisEngine.fen(),
@@ -1169,6 +1377,7 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
 
     for (let i = 0; i < history.length; i++) {
       if (signal?.aborted) throw new DOMException('Analysis was cancelled.', 'AbortError');
+      scheduleLookahead(i);
       const move = history[i];
       const isWhite = analysisEngine.turn() === 'w';
       const fenBefore = analysisEngine.fen();
@@ -1195,18 +1404,31 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
       const hangingPieces = hangingAfter.filter((piece) =>
         !hangingBefore.some((before) => before.square === piece.square && before.piece === piece.piece)
       );
-      const afterEval = await evaluateFen(analysisEngine.fen());
+      const afterEval = isInteriorBookPly(i)
+        ? {
+            source: engine ? 'stockfish-book-skip' : 'local-minimax-book-skip',
+            whiteCp: currentEval.whiteCp,
+            mate: null,
+            depth: 0,
+            nodes: 0,
+            bestMove: plyMeta[i + 1].executed,
+            bestMoveUci: `${plyMeta[i + 1].executed.from}${plyMeta[i + 1].executed.to}${plyMeta[i + 1].executed.promotion || ''}`,
+            lines: []
+          }
+        : await evaluateFen(analysisEngine.fen());
       const playedScore = afterEval.whiteCp;
       const moverSign = isWhite ? 1 : -1;
-      const bestNormCp = normalizeEvaluationToWhiteCp({ whiteCp: bestScore, mate: currentEval.mate });
-      const playedNormCp = normalizeEvaluationToWhiteCp({ whiteCp: playedScore, mate: afterEval.mate });
+      const bestNormCp = normalizeEvaluationToWhiteCp({ whiteCp: bestScore, mate: currentEval.mate, turn: fenBefore.split(' ')[1] });
+      const playedNormCp = normalizeEvaluationToWhiteCp({ whiteCp: playedScore, mate: afterEval.mate, turn: analysisEngine.turn() });
       const bestWinChance = centipawnsToWinChance(bestNormCp * moverSign);
       const playedWinChance = centipawnsToWinChance(playedNormCp * moverSign);
       const winLoss = Math.max(0, bestWinChance - playedWinChance);
       const cpLoss = calculateCentipawnLoss(bestScore, playedScore, isWhite, currentEval.mate, afterEval.mate);
+      const deliveredCheckmate = afterEval.mate === 0 && (afterEval.whiteCp * moverSign > 0);
+      const maintainedMate = (afterEval.mate !== null && afterEval.mate !== 0 && afterEval.mate * moverSign > 0) || deliveredCheckmate;
       const missedTactic = currentEval.mate !== null &&
         currentEval.mate * moverSign > 0 &&
-        !(afterEval.mate !== null && afterEval.mate * moverSign > 0);
+        !maintainedMate;
 
       const secondBestLine = currentEval.lines && currentEval.lines.length > 1 ? currentEval.lines[1] : null;
 
@@ -1244,8 +1466,8 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
       const explanation = [result.explanation, ...annotations].join(' ');
 
       const pointLoss = getExpectedPointsLoss(
-        { type: currentEval.mate !== null ? 'mate' : 'centipawn', value: currentEval.mate ?? bestScore },
-        { type: afterEval.mate !== null ? 'mate' : 'centipawn', value: afterEval.mate ?? playedScore },
+        { type: currentEval.mate !== null ? 'mate' : 'centipawn', value: currentEval.mate ?? bestScore, whiteCp: bestScore, turn: fenBefore.split(' ')[1] },
+        { type: afterEval.mate !== null ? 'mate' : 'centipawn', value: afterEval.mate ?? playedScore, whiteCp: playedScore, turn: analysisEngine.turn() },
         isWhite ? 'w' : 'b'
       );
       const effectivePointLoss = isBookMove ? 0 : pointLoss;
@@ -1298,24 +1520,161 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
           ...analyzedPositions,
           ...preview.positions.slice(analyzedPositions.length)
         ];
+        const pass1Scale = enableAdaptive && engine ? 80 : 100;
         onProgress({
           current: i + 1,
           total: history.length,
-          percentage: Math.round(((i + 1) / history.length) * 100),
+          percentage: Math.round(((i + 1) / history.length) * pass1Scale),
           report: {
             ...preview,
             positions: partialPositions,
             engine: {
               name: sourceName,
               version: engine?.engineVersion || 'built-in deterministic minimax',
-              depth: engine?.depth || 2,
-              threads: engine?.settings.threads || 1,
-              hashMb: engine?.settings.hashMb || 0,
-              multiPv: engine?.settings.multiPv || 1
+              depth: engine ? searchOpts.depth : 2,
+              threads: engine?.settings?.threads || 1,
+              hashMb: engine?.settings?.hashMb || 0,
+              multiPv: searchOpts.multiPv
             }
           }
         });
         await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    }
+
+    // Pass 2: Selective Adaptive Deepening on genuinely critical positions
+    if (enableAdaptive && engine && maxDeepPositions > 0) {
+      const criticalSelections = selectCriticalPositionsForDeepening(analyzedPositions, { maxDeepPositions });
+      for (let idx = 0; idx < criticalSelections.length; idx++) {
+        if (signal?.aborted) throw new DOMException('Analysis was cancelled.', 'AbortError');
+        const { ply, reasons } = criticalSelections[idx];
+        const pos = analyzedPositions[ply];
+        const prevPos = analyzedPositions[ply - 1];
+        if (!pos || !prevPos) continue;
+
+        const [deepBeforeEval, deepAfterEval] = await Promise.all([
+          evaluateFen(prevPos.fen, { depth: targetDeepDepth, multiPv: searchOpts.multiPv }),
+          evaluateFen(pos.fen, { depth: targetDeepDepth, multiPv: searchOpts.multiPv })
+        ]);
+        if (signal?.aborted) throw new DOMException('Analysis was cancelled.', 'AbortError');
+
+        const chessBefore = new Chess(prevPos.fen);
+        const movePlayed = chessBefore.moves({ verbose: true }).find(
+          (m) => `${m.from}${m.to}${m.promotion || ''}` === pos.uci
+        );
+        if (!movePlayed) continue;
+
+        const isWhite = pos.isWhite;
+        const moverSign = isWhite ? 1 : -1;
+        const deepBestScore = deepBeforeEval.whiteCp;
+        const deepPlayedScore = deepAfterEval.whiteCp;
+        const deepBestMove = deepBeforeEval.bestMove || pos.bestMove;
+        const deepSecondLine = deepBeforeEval.lines && deepBeforeEval.lines.length > 1 ? deepBeforeEval.lines[1] : null;
+        const deepCpLoss = calculateCentipawnLoss(deepBestScore, deepPlayedScore, isWhite, deepBeforeEval.mate, deepAfterEval.mate);
+
+        const deepBestNormCp = normalizeEvaluationToWhiteCp({ whiteCp: deepBestScore, mate: deepBeforeEval.mate, turn: prevPos.fen.split(' ')[1] });
+        const deepPlayedNormCp = normalizeEvaluationToWhiteCp({ whiteCp: deepPlayedScore, mate: deepAfterEval.mate, turn: pos.fen.split(' ')[1] });
+        const deepBestWin = centipawnsToWinChance(deepBestNormCp * moverSign);
+        const deepPlayedWin = centipawnsToWinChance(deepPlayedNormCp * moverSign);
+        const deepWinLoss = Math.max(0, deepBestWin - deepPlayedWin);
+
+        const deepDeliveredCheckmate = deepAfterEval.mate === 0 && (deepAfterEval.whiteCp * moverSign > 0);
+        const deepMaintainedMate = (deepAfterEval.mate !== null && deepAfterEval.mate !== 0 && deepAfterEval.mate * moverSign > 0) || deepDeliveredCheckmate;
+        const deepMissedTactic = deepBeforeEval.mate !== null && deepBeforeEval.mate * moverSign > 0 && !deepMaintainedMate;
+
+        const deepClassResult = classifyMove({
+          movePlayed,
+          bestMove: deepBestMove,
+          winChanceBest: deepBestWin,
+          winChancePlayed: deepPlayedWin,
+          scoreBest: deepBestScore,
+          scorePlayed: deepPlayedScore,
+          mateBest: deepBeforeEval.mate,
+          matePlayed: deepAfterEval.mate,
+          secondBestLine: deepSecondLine,
+          cpLoss: deepCpLoss,
+          isWhite,
+          plyIndex: ply,
+          chessBefore
+        });
+
+        const deepPointLoss = getExpectedPointsLoss(
+          { type: deepBeforeEval.mate !== null ? 'mate' : 'centipawn', value: deepBeforeEval.mate ?? deepBestScore, whiteCp: deepBestScore, turn: prevPos.fen.split(' ')[1] },
+          { type: deepAfterEval.mate !== null ? 'mate' : 'centipawn', value: deepAfterEval.mate ?? deepPlayedScore, whiteCp: deepPlayedScore, turn: pos.fen.split(' ')[1] },
+          isWhite ? 'w' : 'b'
+        );
+
+        // Preserve original Pass 1 evaluation for debugging & comparison
+        const baseEvaluation = {
+          score: pos.score,
+          scoreBefore: pos.scoreBefore,
+          mate: pos.mate,
+          mateBefore: pos.mateBefore,
+          depth: pos.depth,
+          classification: pos.classification,
+          accuracy: pos.accuracy,
+          cpLoss: pos.cpLoss,
+          bestMove: pos.bestMove,
+          lines: pos.lines
+        };
+
+        // Adjust cumulative CP loss sums for ACPL
+        if (!pos.isBook) {
+          if (isWhite) whiteCpLossSum += (deepCpLoss - pos.cpLossRaw);
+          else blackCpLossSum += (deepCpLoss - pos.cpLossRaw);
+        }
+
+        analyzedPositions[ply] = {
+          ...pos,
+          score: deepPlayedScore,
+          scoreBefore: deepBestScore,
+          scoreAfter: deepPlayedScore,
+          mate: deepAfterEval.mate,
+          mateBefore: deepBeforeEval.mate,
+          winChance: centipawnsToWinChance(deepPlayedScore),
+          classification: deepClassResult.classification,
+          accuracy: pos.isBook ? 100 : calculateMoveAccuracy(deepPointLoss),
+          cpLoss: Math.round(deepCpLoss),
+          cpLossRaw: deepCpLoss,
+          winLoss: deepWinLoss,
+          bestMove: deepBestMove ? {
+            san: deepBestMove.san,
+            from: deepBestMove.from,
+            to: deepBestMove.to,
+            uci: deepBestMove.uci || `${deepBestMove.from}${deepBestMove.to}${deepBestMove.promotion || ''}`
+          } : pos.bestMove,
+          lines: deepAfterEval.lines,
+          depth: deepAfterEval.depth,
+          nodes: deepAfterEval.nodes,
+          missedTactic: !pos.isBook && deepMissedTactic,
+          explanation: deepClassResult.explanation,
+          deepened: true,
+          deepeningReasons: reasons,
+          baseEvaluation
+        };
+
+        if (onProgress) {
+          onProgress({
+            current: history.length,
+            total: history.length,
+            percentage: 80 + Math.round(((idx + 1) / criticalSelections.length) * 20),
+            phase: 'deepening',
+            report: {
+              ...preview,
+              positions: [...analyzedPositions],
+              engine: {
+                name: sourceName,
+                version: engine?.engineVersion || 'built-in deterministic minimax',
+                depth: searchOpts.depth,
+                deepDepth: targetDeepDepth,
+                threads: engine?.settings?.threads || 1,
+                hashMb: engine?.settings?.hashMb || 0,
+                multiPv: searchOpts.multiPv
+              }
+            }
+          });
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
       }
     }
   } finally {
@@ -1364,38 +1723,96 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
     gameOpening = preview.opening;
   }
 
-  return {
-    headers: {
-      white: headers.White || 'White Player',
-      black: headers.Black || 'Black Player',
-      event: headers.Event || 'Casual Game',
-      date: headers.Date || new Date().toISOString().slice(0, 10),
-      result: headers.Result || '*',
-      whiteElo: headers.WhiteElo || '?',
-      blackElo: headers.BlackElo || '?'
-    },
+  const reportHeaders = {
+    white: headers.White || 'White Player',
+    black: headers.Black || 'Black Player',
+    event: headers.Event || 'Casual Game',
+    date: headers.Date || new Date().toISOString().slice(0, 10),
+    result: headers.Result || '*',
+    whiteElo: headers.WhiteElo || '?',
+    blackElo: headers.BlackElo || '?'
+  };
+  const reportAccuracies = { white: whiteAccuracy, black: blackAccuracy };
+  const reportAcpl = { white: whiteAcpl, black: blackAcpl };
+  const reportBreakdown = {
+    white: countClassifications(whiteMoves),
+    black: countClassifications(blackMoves)
+  };
+
+  const comprehensive = buildComprehensiveReport({
+    headers: reportHeaders,
     opening: gameOpening,
-    accuracies: {
-      white: whiteAccuracy,
-      black: blackAccuracy
-    },
-    acpl: {
-      white: whiteAcpl,
-      black: blackAcpl
-    },
-    breakdown: {
-      white: countClassifications(whiteMoves),
-      black: countClassifications(blackMoves)
-    },
+    accuracies: reportAccuracies,
+    acpl: reportAcpl,
+    breakdown: reportBreakdown,
+    positions: analyzedPositions,
+    totalPlies: history.length
+  });
+
+  return {
+    headers: reportHeaders,
+    opening: gameOpening,
+    accuracies: reportAccuracies,
+    acpl: reportAcpl,
+    breakdown: reportBreakdown,
     engine: {
       name: sourceName,
       version: engine?.engineVersion || (typeof Worker === 'function' ? 'Stockfish Lite (WASM)' : 'built-in deterministic minimax'),
-      depth: engine ? engine.depth : 2,
+      depth: engine ? searchOpts.depth : 2,
+      deepDepth: engine && enableAdaptive ? targetDeepDepth : null,
       threads: 1,
       hashMb: safeHash,
-      multiPv: multiPv
+      multiPv: searchOpts.multiPv,
+      timeLimitMs: searchOpts.timeLimitMs,
+      deepenedCount: analyzedPositions.filter((p) => p.deepened).length
     },
     positions: analyzedPositions,
-    totalPlies: history.length
+    totalPlies: history.length,
+    comprehensive
+  };
+}
+
+/**
+ * Builds the optional comprehensive game report from an already-analyzed report object.
+ * Can also be called lazily on older saved reports that lack `comprehensive`.
+ */
+export function buildComprehensiveReport(report) {
+  if (!report || !Array.isArray(report.positions)) return null;
+  const positions = report.positions;
+  const headers = report.headers || {};
+  const accuracies = report.accuracies || { white: null, black: null };
+  const acpl = report.acpl || { white: null, black: null };
+  const totalPlies = report.totalPlies ?? Math.max(0, positions.length - 1);
+
+  const phases = analyzeGamePhases(positions);
+  const opening = analyzeOpeningPhase(positions, {
+    gameOpening: report.opening || null,
+    openingEndPly: phases.boundaries.openingEndPly
+  });
+  const tacticalSummary = analyzeTacticalMotifs(positions);
+  const criticalMoments = selectCriticalMoments(positions, tacticalSummary);
+
+  const wAcc = accuracies.white ?? 0;
+  const bAcc = accuracies.black ?? 0;
+  const verdict = Math.abs(wAcc - bAcc) >= 10
+    ? `${wAcc > bAcc ? 'White' : 'Black'} played more accurately (${Math.max(wAcc, bAcc)}% vs ${Math.min(wAcc, bAcc)}%), deciding the game across ${criticalMoments.length} key turning point(s).`
+    : `A competitive game (${wAcc}% vs ${bAcc}% accuracy) shaped by ${criticalMoments.length} critical moment(s).`;
+
+  return {
+    schemaVersion: 1,
+    summary: {
+      players: {
+        white: { name: headers.white || 'White Player', elo: headers.whiteElo || '?', accuracy: accuracies.white, acpl: acpl.white },
+        black: { name: headers.black || 'Black Player', elo: headers.blackElo || '?', accuracy: accuracies.black, acpl: acpl.black }
+      },
+      result: headers.result || '*',
+      totalMoves: Math.ceil(totalPlies / 2),
+      turningPointsCount: criticalMoments.length,
+      verdict
+    },
+    opening,
+    phases,
+    tacticalSummary,
+    criticalMoments
   };
 }

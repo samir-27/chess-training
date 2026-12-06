@@ -1,4 +1,3 @@
-import React from 'react';
 import DashboardView from '../../components/dashboard/DashboardView.jsx';
 
 export default function HomePage({

@@ -1,4 +1,3 @@
-import React from 'react';
 import GameAnalysisView from '../../components/analysis/GameAnalysisView.jsx';
 
 export default function GameAnalysisPage({

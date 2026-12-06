@@ -1,18 +1,12 @@
 import { Router } from 'express';
-import { createAnonymousSession } from '../services/sessionToken.js';
+import { createSession } from '../controllers/sessionController.js';
 
 const router = Router();
 
-router.post('/', async (_req, res, next) => {
-  try {
-    const { token, session } = await createAnonymousSession();
-    res.status(201).json({
-      token,
-      expiresAt: session.expiresAt
-    });
-  } catch (error) {
-    next(error);
-  }
-});
+function asyncRoute(handler) {
+  return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
+}
+
+router.post('/', asyncRoute(createSession));
 
 export default router;

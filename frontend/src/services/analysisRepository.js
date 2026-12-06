@@ -1,6 +1,8 @@
 const LOCAL_ANALYSES_KEY = 'chess_analysis_v2_records';
 const SESSION_TOKEN_KEY = 'chess_analysis_v2_session';
 const LAST_ANALYSIS_KEY = 'chess_analysis_v2_last_id';
+const COACH_THREADS_KEY = 'chess_coach_v1_threads';
+const MAX_COACH_MESSAGES = 20;
 const API_BASE = import.meta.env?.VITE_API_BASE_URL || '/api';
 
 export class AnalysisApiError extends Error {
@@ -257,4 +259,34 @@ export async function getApiHealth() {
     );
   }
   return response.json();
+}
+
+export async function askCoachQuestion({ question, context, history = [] }) {
+  return request('/coach/chat', {
+    method: 'POST',
+    body: JSON.stringify({ question, context, history })
+  });
+}
+
+export function readCoachThread(threadId = 'draft') {
+  try {
+    const all = JSON.parse(globalThis.localStorage?.getItem(COACH_THREADS_KEY) || '{}');
+    const list = all && typeof all === 'object' ? all[String(threadId || 'draft')] : null;
+    return Array.isArray(list) ? list.slice(-MAX_COACH_MESSAGES) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCoachThread(threadId = 'draft', messages = []) {
+  try {
+    const key = String(threadId || 'draft');
+    const all = JSON.parse(globalThis.localStorage?.getItem(COACH_THREADS_KEY) || '{}');
+    const safeAll = all && typeof all === 'object' && !Array.isArray(all) ? all : {};
+    safeAll[key] = Array.isArray(messages) ? messages.slice(-MAX_COACH_MESSAGES) : [];
+    globalThis.localStorage?.setItem(COACH_THREADS_KEY, JSON.stringify(safeAll));
+    return safeAll[key];
+  } catch {
+    return Array.isArray(messages) ? messages.slice(-MAX_COACH_MESSAGES) : [];
+  }
 }

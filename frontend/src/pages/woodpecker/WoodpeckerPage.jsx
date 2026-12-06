@@ -1,4 +1,3 @@
-import React from 'react';
 import WoodpeckerView from '../../components/woodpecker/WoodpeckerView.jsx';
 import TrainingWorkspace from '../../components/training/TrainingWorkspace.jsx';
 

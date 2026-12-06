@@ -10,6 +10,24 @@ export function selectCommentaryCandidates(report) {
   const positions = report?.positions;
   if (!Array.isArray(positions)) return [];
 
+  const comprehensive = report?.comprehensive || null;
+  const boundaries = comprehensive?.phases?.boundaries || null;
+  const playedMotifsMap = new Map(
+    (comprehensive?.tacticalSummary?.motifsPlayed || []).map((m) => [m.ply, m.motifs])
+  );
+  const missedMotifsMap = new Map(
+    (comprehensive?.tacticalSummary?.motifsMissed || []).map((m) => [m.ply, m.motifs])
+  );
+
+  const getPhase = (ply) => {
+    if (!boundaries) return null;
+    if (ply <= (boundaries.openingEndPly ?? 0)) return 'opening';
+    if (boundaries.endgameStartPly !== null && boundaries.endgameStartPly !== undefined && ply >= boundaries.endgameStartPly) {
+      return 'endgame';
+    }
+    return 'middlegame';
+  };
+
   const candidates = positions.flatMap((position, index) => {
     if (index === 0 || !position?.uci || !position?.classification) return [];
     const cpLoss = Number(position.cpLossRaw ?? position.cpLoss ?? 0);
@@ -57,7 +75,10 @@ export function selectCommentaryCandidates(report) {
       verifiedFindings: {
         missedWinningMate: missedTactic,
         hangingPieces: (position.hangingPieces || []).map(({ square, piece }) => ({ square, piece })),
-        defendedCheck: criticalDefense
+        defendedCheck: criticalDefense,
+        phase: getPhase(position.ply),
+        motifsPlayed: playedMotifsMap.get(position.ply) || [],
+        motifsMissed: missedMotifsMap.get(position.ply) || []
       },
       engine: {
         depth: position.depth ?? before.depth,
@@ -91,6 +112,10 @@ export function createCommentaryFallback(candidate) {
   }
   if (candidate.verifiedFindings.missedWinningMate) {
     return `A forced mate was available, but this move lets the opponent escape it.`;
+  }
+  if (candidate.verifiedFindings.motifsMissed?.length) {
+    const motifText = candidate.verifiedFindings.motifsMissed.map((m) => m.replace(/_/g, ' ')).join(', ');
+    return `Overlooked a tactical ${motifText}; ${candidate.bestMove.san} was stronger.`;
   }
   if (Number.isFinite(candidate.cpLoss) && candidate.cpLoss >= COMMENTARY_RULES.mistakeCpLoss) {
     return `This move gives up about ${(candidate.cpLoss / 100).toFixed(1)} pawns of engine evaluation; ${candidate.bestMove.san} was stronger.`;

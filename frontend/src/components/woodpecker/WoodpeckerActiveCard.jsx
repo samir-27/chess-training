@@ -1,4 +1,3 @@
-import React from 'react';
 import { Zap, Play, Trash2, Plus, CheckCircle2, RotateCw, Calendar, Target } from 'lucide-react';
 
 export default function WoodpeckerActiveCard({

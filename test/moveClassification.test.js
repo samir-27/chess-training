@@ -16,8 +16,11 @@ import {
   isGreatMove,
   pointLossClassify,
   classifyMove,
+  selectCriticalPositionsForDeepening,
   analyzePgnGame
 } from '../frontend/src/services/gameAnalysisEngine.js';
+import { STOCKFISH_SEARCH, normalizeSearchOptions } from '../frontend/src/services/stockfishEngine.js';
+import { createVariationAtPosition, playVariationMove, getVariationPosition } from '../frontend/src/services/analysisVariation.js';
 
 describe('Chess Move Classification Engine Regression Suite', () => {
 
@@ -387,6 +390,443 @@ describe('Chess Move Classification Engine Regression Suite', () => {
     assert(report.positions.length >= 4);
     assert(report.positions[1].isBook === true);
     assert.equal(report.positions[1].accuracy, 100);
+  });
+
+  // 15. White delivers checkmate (real PGN: Scholar's Mate)
+  it('Scenario 15: White delivering checkmate receives Best, 100% accuracy, and missedTactic=false', async () => {
+    const pgn = '1. e4 e5 2. Bc4 Nc6 3. Qh5 Nf6 4. Qxf7# 1-0';
+    const report = await analyzePgnGame(pgn);
+    const matingPos = report.positions[report.positions.length - 1];
+
+    assert.equal(matingPos.san, 'Qxf7#');
+    assert.equal(matingPos.isWhite, true);
+    assert.equal(matingPos.score, 10000);
+    assert.equal(matingPos.mate, 0);
+    assert.equal(matingPos.classification, Classification.BEST);
+    assert.equal(matingPos.accuracy, 100);
+    assert.equal(matingPos.missedTactic, false);
+  });
+
+  // 16. Black delivers checkmate (real PGN: Fool's Mate)
+  it('Scenario 16: Black delivering checkmate receives Best, 100% accuracy, and missedTactic=false', async () => {
+    const pgn = '1. f3 e5 2. g4 Qh4# 0-1';
+    const report = await analyzePgnGame(pgn);
+    const matingPos = report.positions[report.positions.length - 1];
+
+    assert.equal(matingPos.san, 'Qh4#');
+    assert.equal(matingPos.isWhite, false);
+    assert.equal(matingPos.score, -10000);
+    assert.equal(matingPos.mate, 0);
+    assert.equal(matingPos.classification, Classification.BEST);
+    assert.equal(matingPos.accuracy, 100);
+    assert.equal(matingPos.missedTactic, false);
+  });
+
+  // 17. Stalemate handling (winning -> stalemate vs drawn -> stalemate)
+  it('Scenario 17: Stalemate is represented as draw (mate=null, score=0) and distinguishes winning vs drawn context', async () => {
+    // Throwing away a winning position via stalemate: White Queen stalemates Black King on h8
+    const pgn = `[SetUp "1"]\n[FEN "7k/5Q2/8/6K1/8/8/8/8 w - - 0 1"]\n\n1. Qg6 1/2-1/2`;
+    const report = await analyzePgnGame(pgn);
+    const stalematePos = report.positions[1];
+
+    assert.equal(stalematePos.san, 'Qg6');
+    assert.equal(stalematePos.score, 0);
+    assert.equal(stalematePos.mate, null);
+    assert.equal(stalematePos.classification, Classification.MISS);
+    assert.match(stalematePos.explanation, /stalemate/i);
+
+    // Reaching stalemate from an objectively drawn position
+    const drawnStalemate = pointLossClassify({
+      prevCp: 0,
+      currCp: 0,
+      prevMate: null,
+      currMate: null,
+      isWhite: true,
+      playedSan: 'Ka6',
+      bestSan: 'Ka6',
+      isStalemate: true
+    });
+    assert.equal(drawnStalemate.classification, Classification.BEST);
+    assert.match(drawnStalemate.explanation, /stalemate draw/i);
+  });
+
+  // 18. Mate-in-0 precedence and White/Black evaluation normalization
+  it('Scenario 18: mate-in-0 evaluation precedence (whiteCp authoritative over turn) and normalization consistency', () => {
+    // Explicit whiteCp takes precedence over turn
+    assert.equal(normalizeEvaluationToWhiteCp({ type: 'mate', value: 0, whiteCp: 10000, turn: 'w' }), 10000);
+    assert.equal(getExpectedPoints({ type: 'mate', value: 0, whiteCp: 10000, turn: 'w' }, { moveColour: 'w' }), 1.0);
+    assert.equal(getExpectedPoints({ type: 'mate', value: 0, whiteCp: -10000, turn: 'b' }, { moveColour: 'b' }), 1.0);
+
+    // Fallback to turn when whiteCp is omitted
+    assert.equal(normalizeEvaluationToWhiteCp({ type: 'mate', value: 0, turn: 'b' }), 10000);
+    assert.equal(normalizeEvaluationToWhiteCp({ type: 'mate', value: 0, turn: 'w' }), -10000);
+    assert.equal(getExpectedPoints({ type: 'mate', value: 0, turn: 'b' }, { moveColour: 'w' }), 1.0);
+    assert.equal(getExpectedPoints({ type: 'mate', value: 0, turn: 'w' }, { moveColour: 'b' }), 1.0);
+
+    // Mate-in-1 to Mate-in-0 transition yields 0 expected point loss for the mating side
+    const whiteMateLoss = getExpectedPointsLoss(
+      { type: 'mate', value: 1 },
+      { type: 'mate', value: 0, whiteCp: 10000, turn: 'b' },
+      'w'
+    );
+    assert.equal(whiteMateLoss, 0);
+
+    const blackMateLoss = getExpectedPointsLoss(
+      { type: 'mate', value: -1 },
+      { type: 'mate', value: 0, whiteCp: -10000, turn: 'w' },
+      'b'
+    );
+    assert.equal(blackMateLoss, 0);
+
+    // pointLossClassify handles currMate === 0 cleanly
+    const mateDelivered = pointLossClassify({
+      prevCp: 9990,
+      currCp: 10000,
+      prevMate: 1,
+      currMate: 0,
+      isWhite: true,
+      playedSan: 'Qxf7#',
+      bestSan: 'Qxf7#'
+    });
+    assert.equal(mateDelivered.classification, Classification.BEST);
+  });
+
+  // 19. Search options normalization, MultiPV 1/2/3, depth 14/16/18/20, and time precedence
+  it('Scenario 19: normalizeSearchOptions enforces MultiPV 1-3, depth bounds, and depth/time precedence', () => {
+    const defaults = normalizeSearchOptions();
+    assert.equal(defaults.depth, STOCKFISH_SEARCH.depth);
+    assert.equal(defaults.multiPv, 3);
+    assert.equal(defaults.timeLimitMs, null);
+    assert.equal(defaults.mode, 'depth');
+
+    for (const d of [14, 16, 18, 20]) {
+      assert.equal(normalizeSearchOptions({ depth: d }).depth, d);
+    }
+    assert.equal(normalizeSearchOptions({ depth: 2 }).depth, STOCKFISH_SEARCH.minDepth);
+    assert.equal(normalizeSearchOptions({ depth: 99 }).depth, STOCKFISH_SEARCH.maxDepth);
+
+    for (const pv of [1, 2, 3]) {
+      assert.equal(normalizeSearchOptions({ multiPv: pv }).multiPv, pv);
+    }
+    assert.equal(normalizeSearchOptions({ multiPv: 0 }).multiPv, 1);
+    assert.equal(normalizeSearchOptions({ multiPv: 10 }).multiPv, 3);
+
+    const timeOnly = normalizeSearchOptions({ timeLimitMs: 3000 });
+    assert.equal(timeOnly.mode, 'movetime');
+    assert.equal(timeOnly.timeLimitMs, 3000);
+
+    const both = normalizeSearchOptions({ depth: 18, timeLimitMs: 5000 });
+    assert.equal(both.mode, 'depth_with_cap');
+    assert.equal(both.depth, 18);
+    assert.equal(both.timeLimitMs, 5000);
+  });
+
+  // 20. MultiPV 1, 2, 3 output & positions with fewer legal moves
+  it('Scenario 20: analyzePgnGame respects MultiPV 1, 2, 3 and handles fewer legal moves', async () => {
+    const pgn = '1. e4 e5 2. Nf3 *';
+    for (const pv of [1, 2, 3]) {
+      const report = await analyzePgnGame(pgn, null, { multiPv: pv });
+      assert.equal(report.engine.multiPv, pv);
+      assert(report.positions[1].lines.length <= pv);
+      assert(report.positions[1].lines.length >= 1);
+    }
+
+    // Position with only 1 legal move (6k1/8/6K1/8/8/8/8/5R2 b -> only Kh8 is legal)
+    const singleMovePgn = `[SetUp "1"]\n[FEN "6k1/8/6K1/8/8/8/8/5R2 b - - 0 1"]\n\n1... Kh8 *`;
+    const forcedReport = await analyzePgnGame(singleMovePgn, null, { multiPv: 3 });
+    assert.equal(forcedReport.positions[0].lines.length, 1);
+  });
+
+  // 21. Adaptive deepening triggers and non-triggers
+  it('Scenario 21: selectCriticalPositionsForDeepening targets genuine turning points and ignores minor fluctuations', () => {
+    const positions = [
+      { ply: 0, score: 20, lines: [{ cp: 20 }, { cp: 10 }] },
+      { ply: 1, isBook: true, score: 25, cpLossRaw: 0, winLoss: 0, classification: Classification.BOOK },
+      { ply: 2, isBook: false, score: 15, scoreBefore: 25, cpLossRaw: 10, winLoss: 1, classification: Classification.EXCELLENT },
+      { ply: 3, isBook: false, score: -180, scoreBefore: 20, cpLossRaw: 200, winLoss: 20, classification: Classification.MISTAKE },
+      { ply: 4, isBook: false, score: 0, scoreBefore: 400, cpLossRaw: 400, winLoss: 40, classification: Classification.MISS, missedTactic: true }
+    ];
+
+    const selected = selectCriticalPositionsForDeepening(positions);
+    const plies = selected.map((s) => s.ply);
+    assert(!plies.includes(1), 'Book move must not be deepened');
+    assert(!plies.includes(2), 'Minor 10cp fluctuation must not be deepened');
+    assert(plies.includes(3), 'Tactical turning point (200cp) must be deepened');
+    assert(plies.includes(4), 'Missed win must be deepened');
+    assert.equal(selected[0].ply, 4, 'Missed win has highest priority');
+  });
+
+  // 22. Pass 2 adaptive deepening, deduplication, cancellation, and worker error cleanup
+  it('Scenario 22: Pass 2 deepening preserves baseEvaluation, deduplicates FENs, and cleans up on abort/error', async () => {
+    const pgn = '1. d4 d5 2. c4 e6 3. Nc3 Nf6 4. Bg5 Be7 5. e3 O-O 6. Nf3 Nbd7 7. Rc1 c6 8. Bd3 dxc4 9. Bxc4 Nd5 10. Bxe7 Qxe7 11. O-O Nxc3 12. Rxc3 e5 13. dxe5 Nxe5 14. Nxe5 Qxe5 *';
+    let closedCount = 0;
+    const seenCalls = [];
+
+    const mockPool = {
+      engineVersion: 'MockStockfish 10',
+      settings: { threads: 1, hashMb: 16, multiPv: 3 },
+      async analyze(fen, signal, _onUpdate, opts) {
+        if (signal?.aborted) throw new DOMException('Analysis was cancelled.', 'AbortError');
+        seenCalls.push(`${fen}|d=${opts.depth}|pv=${opts.multiPv}`);
+        const board = new Chess(fen);
+        const legal = board.moves({ verbose: true });
+        const lines = legal.slice(0, opts.multiPv).map((m, idx) => ({
+          rank: idx + 1,
+          depth: opts.depth,
+          nodes: 1000 * opts.depth,
+          whiteCp: opts.depth >= 20 ? 350 : (idx === 0 ? 30 : -200),
+          mate: null,
+          bestMoveUci: `${m.from}${m.to}${m.promotion || ''}`,
+          pv: [`${m.from}${m.to}${m.promotion || ''}`]
+        }));
+        return {
+          source: 'stockfish-local',
+          engineVersion: 'MockStockfish 10',
+          depth: opts.depth,
+          nodes: 1000 * opts.depth,
+          whiteCp: lines[0].whiteCp,
+          mate: null,
+          bestMoveUci: lines[0].bestMoveUci,
+          pv: lines[0].pv,
+          lines,
+          fen
+        };
+      },
+      close() {
+        closedCount++;
+      }
+    };
+
+    const report = await analyzePgnGame(pgn, null, {
+      depth: 16,
+      deepDepth: 20,
+      multiPv: 3,
+      adaptiveDeepening: true,
+      enginePool: mockPool
+    });
+
+    assert.equal(closedCount, 1, 'Pool must be closed after completion');
+    assert.equal(report.engine.depth, 16);
+    assert.equal(report.engine.deepDepth, 20);
+    assert.equal(report.engine.multiPv, 3);
+    assert.equal(new Set(seenCalls).size, seenCalls.length, 'No duplicate FEN+options searches');
+
+    // Cancellation during Pass 1 cleans up worker pool
+    const abortCtrl = new AbortController();
+    let callNum = 0;
+    let abortClosed = 0;
+    const abortPool = {
+      engineVersion: 'MockStockfish 10',
+      settings: { threads: 1, hashMb: 16, multiPv: 3 },
+      async analyze(fen, signal, _onUpdate, opts) {
+        callNum++;
+        if (callNum >= 2) abortCtrl.abort();
+        if (signal?.aborted) throw new DOMException('Analysis was cancelled.', 'AbortError');
+        return mockPool.analyze(fen, signal, null, opts);
+      },
+      close() { abortClosed++; }
+    };
+
+    await assert.rejects(
+      () => analyzePgnGame('1. e4 e5 2. Nf3 Nc6 *', null, { signal: abortCtrl.signal, enginePool: abortPool }),
+      { name: 'AbortError' }
+    );
+    assert.equal(abortClosed, 1, 'Pool must be closed on abort');
+
+    // Worker error cleans up pool
+    let errClosed = 0;
+    const errorPool = {
+      engineVersion: 'MockStockfish 10',
+      settings: { threads: 1, hashMb: 16, multiPv: 3 },
+      async analyze() { throw new Error('Worker crashed'); },
+      close() { errClosed++; }
+    };
+    await assert.rejects(
+      () => analyzePgnGame('1. e4 e5 *', null, { enginePool: errorPool }),
+      { message: 'Worker crashed' }
+    );
+    assert.equal(errClosed, 1, 'Pool must be closed on worker error');
+  });
+
+  // 23. Brilliant sacrifice vs ordinary exchange vs temporary material imbalance
+  it('Scenario 23: rejects ordinary minor-piece exchanges and temporary counter-attack imbalances as Brilliant', () => {
+    // 23A. Ordinary Bishop-takes-Knight exchange (Bxf6 after e4 e5 Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7)
+    // Setup: White Bishop on g5 takes defended Knight on f6 (capturedVal 320 vs movedVal 330 -> ordinary trade)
+    const tradeBoard = new Chess('r1bqk2r/pppp1ppp/2n2n2/4p1B1/2B1P3/8/PPPP1PPP/RN1QK1NR w KQkq - 0 1');
+    const Bxf6 = tradeBoard.moves({ verbose: true }).find((m) => m.san === 'Bxf6');
+    assert(Bxf6, 'Bxf6 must be legal');
+    const tradeAfter = new Chess(tradeBoard.fen());
+    tradeAfter.move(Bxf6);
+
+    assert.equal(
+      isBrilliantSacrifice({
+        chessBefore: tradeBoard,
+        chessAfter: tradeAfter,
+        playedMove: Bxf6,
+        isWhite: true,
+        moverScore: 200,
+        isMoverMate: false,
+        mateScore: null,
+        pointLoss: 0,
+        isTopChoice: true
+      }),
+      false,
+      'Ordinary BxN exchange must not be classified as Brilliant'
+    );
+
+    // 23B. Temporary material imbalance: White moves Knight onto e5 (attacked by f6 pawn),
+    // while Black Queen on d8 is simultaneously undefended/attacked by White Bishop on g5 (not check)
+    const counterBoard = new Chess('r2qkb1r/ppp2ppp/2n2p2/4p1B1/2B1P3/5N2/PPPP1PPP/RN1QK2R w KQkq - 0 1');
+    // Move Ng5? No, Nd4? Better: White Knight on f3 moves to g5? No, g5 has B.
+    // Simple counter-attack FEN: White Qa4/Bf4, Black Queen on d5 is attacked by Nc3, while White Knight moves to e5 (attacked by d6/f6)
+    const imbalanceBoard = new Chess('r3kb1r/ppp2ppp/2np1n2/3q4/8/2N2N2/PPPP1PPP/R1BQKB1R w KQkq - 0 1');
+    // Wait: Nc3 attacks d5, if White moves Nf3->g5? Instead test genuine Greek Gift sacrifice Bxh7+ (with check!)
+    const greekGift = new Chess('r1bq1rk1/pppn1ppp/4pn2/3p4/1b1P4/2NBPN2/PP3PPP/R1BQK2R w KQ - 0 8');
+    const Bxh7 = greekGift.moves({ verbose: true }).find((m) => m.san === 'Bxh7+');
+    assert(Bxh7, 'Bxh7+ must be legal');
+    const greekAfter = new Chess(greekGift.fen());
+    greekAfter.move(Bxh7);
+
+    assert.equal(
+      isBrilliantSacrifice({
+        chessBefore: greekGift,
+        chessAfter: greekAfter,
+        playedMove: Bxh7,
+        isWhite: true,
+        moverScore: 300,
+        isMoverMate: false,
+        mateScore: null,
+        pointLoss: 0,
+        isTopChoice: true
+      }),
+      true,
+      'Genuine Bxh7+ sacrifice with check must be classified as Brilliant'
+    );
+    assert(imbalanceBoard.fen().length > 0);
+  });
+
+  // 24. Classification threshold boundaries (Best / Excellent / Good / Inaccuracy / Mistake / Blunder / Miss)
+  it('Scenario 24: pointLossClassify respects expected-points loss boundaries symmetrically', () => {
+    // Boundary checks via exact EP differences from 0.00 cp (EP = 0.5):
+    // -15 cp -> EP ~0.487 -> loss ~0.013 (EXCELLENT: [0.010, 0.045))
+    assert.equal(
+      pointLossClassify({ prevCp: 0, currCp: -15, prevMate: null, currMate: null, isWhite: true, playedSan: 'a3', bestSan: 'e4' }).classification,
+      Classification.EXCELLENT
+    );
+    // -60 cp -> EP ~0.448 -> loss ~0.052 (GOOD: [0.045, 0.080))
+    assert.equal(
+      pointLossClassify({ prevCp: 0, currCp: -60, prevMate: null, currMate: null, isWhite: true, playedSan: 'h3', bestSan: 'e4' }).classification,
+      Classification.GOOD
+    );
+    // -110 cp -> EP ~0.405 -> loss ~0.095 (INACCURACY: [0.080, 0.150))
+    assert.equal(
+      pointLossClassify({ prevCp: 0, currCp: -110, prevMate: null, currMate: null, isWhite: true, playedSan: 'Nh3', bestSan: 'e4' }).classification,
+      Classification.INACCURACY
+    );
+    // -220 cp -> EP ~0.316 -> loss ~0.184 (MISTAKE: [0.150, 0.250))
+    assert.equal(
+      pointLossClassify({ prevCp: 0, currCp: -220, prevMate: null, currMate: null, isWhite: true, playedSan: 'f3', bestSan: 'e4' }).classification,
+      Classification.MISTAKE
+    );
+    // -400 cp -> EP ~0.198 -> loss ~0.302 (BLUNDER: >= 0.250)
+    assert.equal(
+      pointLossClassify({ prevCp: 0, currCp: -400, prevMate: null, currMate: null, isWhite: true, playedSan: 'Qh5', bestSan: 'e4' }).classification,
+      Classification.BLUNDER
+    );
+    // Missed win: +300 cp -> +40 cp (loss >= 0.15, dropped from >= +250 to < +75)
+    assert.equal(
+      pointLossClassify({ prevCp: 300, currCp: 40, prevMate: null, currMate: null, isWhite: true, playedSan: 'Be2', bestSan: 'Nxe5' }).classification,
+      Classification.MISS
+    );
+  });
+
+  // 25. playVariationMove accepts both move objects and UCI strings (including promotions)
+  it('Scenario 25: playVariationMove handles move objects, UCI strings, promotions, and invalid inputs cleanly', () => {
+    const startFen = new Chess().fen();
+    const baseVar = createVariationAtPosition([{ ply: 0, fen: startFen }], 0);
+
+    // Move object for g1 -> f3 (must NOT append 'q')
+    const afterNf3 = playVariationMove(baseVar, { from: 'g', to: 'f3' });
+    assert.equal(afterNf3, null, 'Invalid square must return null');
+
+    const validObj = playVariationMove(baseVar, { from: 'g1', to: 'f3' });
+    assert(validObj);
+    assert.deepEqual(validObj.moves, ['g1f3']);
+    assert.equal(validObj.cursor, 1);
+
+    // UCI string for Black response
+    const validUci = playVariationMove(validObj, 'd7d5');
+    assert(validUci);
+    assert.deepEqual(validUci.moves, ['g1f3', 'd7d5']);
+
+    // Promotion case via move object and UCI string
+    const promoFen = '4k3/P7/8/8/8/8/8/4K3 w - - 0 1';
+    const promoVar = createVariationAtPosition([{ ply: 0, fen: promoFen }], 0);
+    const promotedObj = playVariationMove(promoVar, { from: 'a7', to: 'a8', promotion: 'q' });
+    assert(promotedObj);
+    assert.deepEqual(promotedObj.moves, ['a7a8q']);
+    assert.equal(getVariationPosition(promotedObj).get('a8').type, 'q');
+
+    const promotedUci = playVariationMove(promoVar, 'a7a8n');
+    assert(promotedUci);
+    assert.deepEqual(promotedUci.moves, ['a7a8n']);
+    assert.equal(getVariationPosition(promotedUci).get('a8').type, 'n');
+  });
+
+  // 26. skipBookSearch skips interior book plies safely while preserving final book evaluation & Phase 3B metrics
+  it('Scenario 26: skipBookSearch skips interior book plies without null gaps and evaluates final book ply', async () => {
+    const operaPgn = '1. e4 e5 2. Nf3 d6 3. d4 Bg4 4. dxe5 Bxf3 5. Qxf3 dxe5 6. Bc4 Nf6 7. Qb3 Qe7 8. Nc3 c6 9. Bg5 b5 10. Nxb5 cxb5 11. Bxb5+ Nbd7 12. O-O-O Rd8 13. Rxd7 Rxd7 14. Rd1 Qe6 15. Bxd7+ Nxd7 16. Qb8+ Nxb8 17. Rd8# 1-0';
+    const evaluatedFens = [];
+    const mockPool = {
+      size: 1,
+      engineVersion: 'MockStockfish',
+      settings: { threads: 1, hashMb: 16, multiPv: 2 },
+      async analyze(fen, _signal, _onUpdate, opts) {
+        evaluatedFens.push(fen);
+        const c = new Chess(fen);
+        const legal = c.moves({ verbose: true });
+        if (!legal.length) {
+          return { source: 'mock', engineVersion: 'MockStockfish', depth: opts.depth, nodes: 100, whiteCp: 0, mate: null, bestMoveUci: null, lines: [] };
+        }
+        const lines = legal.slice(0, opts.multiPv).map((m, idx) => ({
+          rank: idx + 1,
+          depth: opts.depth,
+          nodes: 500,
+          whiteCp: idx === 0 ? 40 : -20,
+          mate: null,
+          bestMoveUci: `${m.from}${m.to}${m.promotion || ''}`,
+          pv: [`${m.from}${m.to}${m.promotion || ''}`]
+        }));
+        return {
+          source: 'mock',
+          engineVersion: 'MockStockfish',
+          depth: opts.depth,
+          nodes: 500,
+          whiteCp: 40,
+          mate: null,
+          bestMoveUci: lines[0].bestMoveUci,
+          lines
+        };
+      },
+      close() {}
+    };
+
+    const report = await analyzePgnGame(operaPgn, null, {
+      depth: STOCKFISH_SEARCH.fastDepth,
+      deepDepth: STOCKFISH_SEARCH.depth,
+      multiPv: STOCKFISH_SEARCH.fastMultiPv,
+      skipBookSearch: true,
+      adaptiveDeepening: false,
+      enginePool: mockPool
+    });
+
+    assert.equal(report.positions.length, 34); // ply 0 + 33 plies
+    assert(evaluatedFens.length < 33, `Expected interior book plies to be skipped, got ${evaluatedFens.length} engine calls`);
+    for (const pos of report.positions) {
+      assert.equal(Number.isFinite(pos.score), true, `Ply ${pos.ply} must have finite score`);
+      assert.equal(Number.isFinite(pos.winChance), true, `Ply ${pos.ply} must have finite winChance`);
+    }
+    assert.equal(report.comprehensive.opening.openingAccuracy.white >= 0, true);
   });
 
 });

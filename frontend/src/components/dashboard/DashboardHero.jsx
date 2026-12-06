@@ -1,4 +1,3 @@
-import React from 'react';
 import { Sparkles, Target, Flame, Clock, Play } from 'lucide-react';
 
 export default function DashboardHero({

@@ -261,18 +261,14 @@ export function importPgnToCourse(pgnContent, options = {}) {
     }
 
     // Validate starting FEN
-    let chessInitOk = false;
     try {
       const c = startingFen ? new Chess(startingFen) : new Chess();
       startingFen = c.fen();
-      chessInitOk = true;
     } catch {
       warnings.push(`Game #${i + 1} has invalid FEN "${gTags.FEN}", skipped.`);
       skippedGames++;
       continue;
     }
-
-    if (!chessInitOk) continue;
 
     // Validate moves
     const { validSan, validUci, moveComments, alternateSolutions } = validateMoves(startingFen, game.moves || []);
@@ -289,12 +285,12 @@ export function importPgnToCourse(pgnContent, options = {}) {
 
     lessonIndex++;
 
-    // Lesson title: prefer Black tag (in Chessable format) or White vs Black or Event
-    let lessonTitle = '';
+    // Lesson title: prefer Black tag (in Chessable format) or White or Event
+    let lessonTitle;
     if (gTags.Black && gTags.Black !== '?') {
       lessonTitle = gTags.Black;
-    } else if (gTags.White && gTags.White !== '?' && gTags.Black && gTags.Black !== '?') {
-      lessonTitle = `${gTags.White} vs. ${gTags.Black}`;
+    } else if (gTags.White && gTags.White !== '?') {
+      lessonTitle = gTags.White;
     } else if (gTags.Event && gTags.Event !== '?') {
       lessonTitle = `${gTags.Event} #${gTags.Round || lessonIndex}`;
     } else {

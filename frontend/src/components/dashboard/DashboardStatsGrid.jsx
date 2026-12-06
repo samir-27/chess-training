@@ -1,4 +1,3 @@
-import React from 'react';
 import { Flame, Target, Trophy, Zap } from 'lucide-react';
 
 export default function DashboardStatsGrid({

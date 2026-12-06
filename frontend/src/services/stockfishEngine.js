@@ -1,11 +1,62 @@
 export const STOCKFISH_SEARCH = Object.freeze({
   depth: 16,
+  fastDepth: 12,
   deepDepth: 20,
+  minDepth: 8,
+  maxDepth: 24,
   threads: 1,
   hashMb: 16,
   multiPv: 3,
-  defaultMultiPv: 2
+  defaultMultiPv: 3,
+  fastMultiPv: 2,
+  minMultiPv: 1,
+  maxMultiPv: 3,
+  defaultTimeLimitMs: 15_000,
+  fastTimeLimitMs: 3_500,
+  maxTimeLimitMs: 60_000
 });
+
+export function getOptimalPoolSize() {
+  if (typeof Worker !== 'function') return 1;
+  const cores = typeof navigator !== 'undefined' ? (navigator.hardwareConcurrency || 1) : 1;
+  return cores >= 4 ? 2 : 1;
+}
+
+/**
+ * Normalizes and clamps search options (depth, multiPv, timeLimitMs) with clear precedence.
+ * When both depth and timeLimitMs are provided, `depth` is the target depth and `timeLimitMs`
+ * acts as an upper-bound movetime cap.
+ */
+export function normalizeSearchOptions(options = {}, defaults = {}) {
+  const baseDepth = Number.isFinite(Number(defaults.depth)) ? Number(defaults.depth) : STOCKFISH_SEARCH.depth;
+  const rawDepth = options.depth !== undefined && options.depth !== null ? Number(options.depth) : baseDepth;
+  const depth = Number.isFinite(rawDepth)
+    ? Math.max(STOCKFISH_SEARCH.minDepth, Math.min(STOCKFISH_SEARCH.maxDepth, Math.round(rawDepth)))
+    : STOCKFISH_SEARCH.depth;
+
+  const baseMultiPv = Number.isFinite(Number(defaults.multiPv)) ? Number(defaults.multiPv) : STOCKFISH_SEARCH.defaultMultiPv;
+  const rawMultiPv = options.multiPv !== undefined && options.multiPv !== null ? Number(options.multiPv) : baseMultiPv;
+  const multiPv = Number.isFinite(rawMultiPv)
+    ? Math.max(STOCKFISH_SEARCH.minMultiPv, Math.min(STOCKFISH_SEARCH.maxMultiPv, Math.round(rawMultiPv)))
+    : STOCKFISH_SEARCH.defaultMultiPv;
+
+  const rawTime = options.timeLimitMs !== undefined && options.timeLimitMs !== null
+    ? Number(options.timeLimitMs)
+    : (defaults.timeLimitMs !== undefined && defaults.timeLimitMs !== null ? Number(defaults.timeLimitMs) : null);
+  const timeLimitMs = (rawTime !== null && Number.isFinite(rawTime) && rawTime > 0)
+    ? Math.max(500, Math.min(STOCKFISH_SEARCH.maxTimeLimitMs, Math.round(rawTime)))
+    : null;
+
+  const hasExplicitDepth = options.depth !== undefined && options.depth !== null && Number.isFinite(Number(options.depth));
+  const hasExplicitTime = options.timeLimitMs !== undefined && options.timeLimitMs !== null && Number.isFinite(Number(options.timeLimitMs)) && Number(options.timeLimitMs) > 0;
+
+  return {
+    depth,
+    multiPv,
+    timeLimitMs,
+    mode: (!hasExplicitDepth && hasExplicitTime) ? 'movetime' : (hasExplicitTime ? 'depth_with_cap' : 'depth')
+  };
+}
 
 const APP_BASE_URL = import.meta.env?.BASE_URL || '/';
 
@@ -69,7 +120,7 @@ export function parseStockfishInfo(line, turn) {
 export class StockfishEngine {
   constructor({
     depth = STOCKFISH_SEARCH.depth,
-    threads = STOCKFISH_SEARCH.threads,
+    threads: _threads = STOCKFISH_SEARCH.threads,
     hashMb = STOCKFISH_SEARCH.hashMb,
     multiPv = STOCKFISH_SEARCH.multiPv,
     workerUrl = getStockfishWorkerUrl()
@@ -133,7 +184,7 @@ export class StockfishEngine {
           search.lines.set(info.multiPv, info);
         }
         if (info.multiPv === 1 && info.pv.length && search.onUpdate) {
-          search.onUpdate(this.buildResult(search.lines, info.pv[0], search.fen));
+          search.onUpdate(this.buildResult(search.lines, info.pv[0], search.fen, search.requestedMultiPv));
         }
       }
     } else if (line.startsWith('bestmove ')) {
@@ -142,7 +193,7 @@ export class StockfishEngine {
       if (search.cancelled) return;
       const bestMoveUci = line.split(/\s+/)[1];
       try {
-        search.resolve(this.buildResult(search.lines, bestMoveUci, search.fen));
+        search.resolve(this.buildResult(search.lines, bestMoveUci, search.fen, search.requestedMultiPv));
       } catch (error) {
         search.rejectOnce(error);
       }
@@ -254,7 +305,7 @@ export class StockfishEngine {
     this.worker.postMessage(`setoption name ${name} value ${value}`);
   }
 
-  async analyze(fen, signal, onUpdate = null) {
+  async analyze(fen, signal, onUpdate = null, options = {}) {
     if (this.closed) throw new Error('Stockfish engine is closed.');
     if (signal?.aborted) throw abortError();
     await this.initialize();
@@ -267,6 +318,22 @@ export class StockfishEngine {
       if (previousSearch.failure) throw previousSearch.failure;
     }
     if (signal?.aborted) throw abortError();
+
+    const normalized = normalizeSearchOptions(options, {
+      depth: this.depth,
+      multiPv: this.settings.multiPv
+    });
+    const clampedMultiPv = this.options.has('MultiPV')
+      ? this.clampOption('MultiPV', normalized.multiPv)
+      : 1;
+    if (clampedMultiPv !== this.settings.multiPv) {
+      this.settings.multiPv = clampedMultiPv;
+      this.worker.postMessage(`setoption name MultiPV value ${clampedMultiPv}`);
+    }
+
+    const searchTimeoutMs = normalized.timeLimitMs
+      ? Math.min(STOCKFISH_SEARCH.maxTimeLimitMs + 3000, normalized.timeLimitMs + 2500)
+      : getAdaptiveSearchTimeLimit(normalized.depth);
 
     const turn = fen.split(' ')[1];
     return new Promise((resolve, reject) => {
@@ -281,6 +348,7 @@ export class StockfishEngine {
       const search = {
         fen,
         turn,
+        requestedMultiPv: clampedMultiPv,
         lines: new Map(),
         onUpdate,
         signal,
@@ -297,28 +365,38 @@ export class StockfishEngine {
       };
       search.abort = () => this.stopSearch(search, abortError());
       search.timeout = setTimeout(() => {
-        const timeoutSeconds = Math.round(getAdaptiveSearchTimeLimit(this.depth) / 1000);
+        const timeoutSeconds = Math.round(searchTimeoutMs / 1000);
         this.stopSearch(
           search,
-          new Error(`Stockfish search exceeded its ${timeoutSeconds} second limit at depth ${this.depth}.`)
+          new Error(`Stockfish search exceeded its ${timeoutSeconds} second limit at depth ${normalized.depth}.`)
         );
-      }, getAdaptiveSearchTimeLimit(this.depth));
+      }, searchTimeoutMs);
 
       this.activeSearch = search;
       signal?.addEventListener('abort', search.abort, { once: true });
       if (signal?.aborted) search.abort();
       this.worker.postMessage(`position fen ${fen}`);
-      if (!search.cancelled) this.worker.postMessage(`go depth ${this.depth}`);
+      if (!search.cancelled) {
+        if (normalized.mode === 'movetime') {
+          this.worker.postMessage(`go movetime ${normalized.timeLimitMs}`);
+        } else if (normalized.mode === 'depth_with_cap') {
+          this.worker.postMessage(`go depth ${normalized.depth} movetime ${normalized.timeLimitMs}`);
+        } else {
+          this.worker.postMessage(`go depth ${normalized.depth}`);
+        }
+      }
     });
   }
 
-  buildResult(lines, bestMoveUci, fen) {
+  buildResult(lines, bestMoveUci, fen, requestedMultiPv = this.settings.multiPv) {
     const orderedLines = [...lines.entries()]
       .sort(([rankA], [rankB]) => rankA - rankB)
       .map(([rank, info]) => ({ ...info, rank }));
     const info = lines.get(1) || orderedLines[0];
     if (!info) throw new Error('Stockfish returned no valid evaluation.');
-    const currentDepthLines = orderedLines.filter((line) => line.depth === info.depth);
+    const targetDepthLines = orderedLines.filter((line) => line.depth === info.depth);
+    const selectedLines = (targetDepthLines.length >= orderedLines.length ? targetDepthLines : orderedLines)
+      .slice(0, Math.max(1, requestedMultiPv || 1));
     const bestMove = bestMoveUci && bestMoveUci !== '(none)' ? bestMoveUci : null;
     return {
       source: 'stockfish-local',
@@ -329,7 +407,7 @@ export class StockfishEngine {
       mate: info.mate,
       bestMoveUci: bestMove,
       pv: info.pv,
-      lines: currentDepthLines.map((line) => ({
+      lines: selectedLines.map((line) => ({
         rank: line.rank,
         depth: line.depth,
         nodes: line.nodes,
@@ -353,7 +431,7 @@ export class StockfishEngine {
 export class StockfishPool {
   constructor({
     depth = STOCKFISH_SEARCH.depth,
-    threads = 1,
+    threads: _threads = 1,
     hashMb = STOCKFISH_SEARCH.hashMb,
     multiPv = 1,
     size = 1
@@ -394,7 +472,11 @@ export class StockfishPool {
 
   release(engine) {
     if (this.closed) {
-      try { engine.close(); } catch {}
+      try {
+        engine.close();
+      } catch {
+        // Ignore close error on teardown
+      }
       return;
     }
     if (this.queue.length > 0) {
@@ -405,11 +487,11 @@ export class StockfishPool {
     }
   }
 
-  async analyze(fen, signal, onUpdate = null) {
+  async analyze(fen, signal, onUpdate = null, options = {}) {
     const engine = await this.acquire(signal);
     try {
-      const result = await engine.analyze(fen, signal, onUpdate);
-      if (engine.engineVersion && this.engineVersion === 'Stockfish (pool)') {
+      const result = await engine.analyze(fen, signal, onUpdate, options);
+      if (engine.engineVersion && this.engineVersion === 'Stockfish Lite (WASM pool)') {
         this.engineVersion = engine.engineVersion;
       }
       return result;
@@ -428,7 +510,9 @@ export class StockfishPool {
     for (const engine of this.engines) {
       try {
         engine.close();
-      } catch {}
+      } catch {
+        // Ignore close error on teardown
+      }
     }
     this.idle = [];
   }

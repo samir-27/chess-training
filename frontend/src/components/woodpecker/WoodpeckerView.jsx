@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { Zap, Plus, BookOpen } from 'lucide-react';
 import { storage } from '../../services/storageService.js';
 import { compareWoodpeckerCycles } from '../../services/trainingStatsService.js';

@@ -1,4 +1,3 @@
-import React from 'react';
 import { Zap, Activity, ArrowRight } from 'lucide-react';
 
 export default function DashboardQuickActions({

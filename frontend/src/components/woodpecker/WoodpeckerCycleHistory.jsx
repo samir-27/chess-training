@@ -1,5 +1,4 @@
-import React from 'react';
-import { Trash2, TrendingDown, TrendingUp, Calendar, Zap, CheckCircle2 } from 'lucide-react';
+import { Trash2, TrendingDown, TrendingUp, Calendar, Zap } from 'lucide-react';
 
 export default function WoodpeckerCycleHistory({
   cycles,

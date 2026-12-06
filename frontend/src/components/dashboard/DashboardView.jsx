@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { storage } from '../../services/storageService.js';
 import { getOverallStats } from '../../services/trainingStatsService.js';
 import DashboardHero from './DashboardHero.jsx';

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { Chess } from 'chess.js';
 import { Chessboard } from 'react-chessboard';
 import {
@@ -10,10 +10,6 @@ import {
   ChevronRight,
   Volume2,
   VolumeX,
-  Volume1,
-  Flag,
-  Award,
-  Clock,
   CheckCircle2,
   AlertCircle,
   HelpCircle,
@@ -75,9 +71,25 @@ export default function TrainingWorkspace({
   const [hintsUsed, setHintsUsed] = useState(0);
   const [boardOrientation, setBoardOrientation] = useState(() => getOrientation(lesson));
   const [selectedTheme, setSelectedTheme] = useState(() => settings.boardTheme || 'classic-wood');
+  const [selectedSquare, setSelectedSquare] = useState(null);
+  const [optionSquares, setOptionSquares] = useState({});
+  const [boardWidth, setBoardWidth] = useState(500);
 
   const startTimeRef = useRef(Date.now());
   const moveTimerRef = useRef(null);
+  const boardContainerRef = useRef(null);
+
+  // Responsive board width observer
+  useEffect(() => {
+    const updateSize = () => {
+      if (!boardContainerRef.current) return;
+      const w = boardContainerRef.current.clientWidth;
+      if (w > 0) setBoardWidth(Math.min(w, 540));
+    };
+    updateSize();
+    window.addEventListener('resize', updateSize);
+    return () => window.removeEventListener('resize', updateSize);
+  }, []);
 
   // Sync board with lesson changes
   useEffect(() => {
@@ -85,6 +97,8 @@ export default function TrainingWorkspace({
     setGame(freshGame);
     setMoveIndex(0);
     setDisplayHint('');
+    setSelectedSquare(null);
+    setOptionSquares({});
 
     // Highlight opponent's setup move if present
     if (lesson?.metadata?.preMove && lesson.metadata.preMove.length >= 4) {
@@ -160,18 +174,23 @@ export default function TrainingWorkspace({
     }
   }, [course?.id, chapter?.id, lesson?.id, mistakesCount, hintsUsed, cycleId, settings, onNext, hasNext]);
 
-  // Handle user piece drop
-  const onDrop = (sourceSquare, targetSquare) => {
+  // Unified move executor for both piece drag & piece click
+  const makeUserMove = useCallback((sourceSquare, targetSquare) => {
     if (isSolved || isRevealing) return false;
 
     try {
       const gameCopy = new Chess(game.fen());
 
-      const move = gameCopy.move({
-        from: sourceSquare,
-        to: targetSquare,
-        promotion: 'q'
-      });
+      let move = null;
+      try {
+        move = gameCopy.move({
+          from: sourceSquare,
+          to: targetSquare,
+          promotion: 'q'
+        });
+      } catch {
+        return false;
+      }
 
       if (!move) return false;
 
@@ -191,6 +210,8 @@ export default function TrainingWorkspace({
         setGame(gameCopy);
         setFeedback(null);
         setHighlightSquares({});
+        setSelectedSquare(null);
+        setOptionSquares({});
 
         if (move.captured) soundManager.playCapture();
         else if (gameCopy.inCheck()) soundManager.playCheck();
@@ -247,18 +268,110 @@ export default function TrainingWorkspace({
 
         return true;
       } else {
-        // Incorrect move
+        // Legal chess move, but incorrect solution
         soundManager.playError();
         setMistakesCount(prev => prev + 1);
         setFeedback({
           type: 'error',
           message: 'Incorrect continuation. Consider king safety and piece vulnerability!'
         });
+        setSelectedSquare(null);
+        setOptionSquares({});
         return false;
       }
     } catch {
       return false;
     }
+  }, [game, isSolved, isRevealing, lesson, moveIndex, handlePuzzleSolved]);
+
+  // Handle user piece drop
+  const onDrop = (sourceSquare, targetSquare) => {
+    setSelectedSquare(null);
+    setOptionSquares({});
+    return makeUserMove(sourceSquare, targetSquare);
+  };
+
+  // Compute dots & highlights for legal target squares
+  const showLegalMovesForSquare = (square) => {
+    try {
+      const legalMoves = game.moves({ square, verbose: true });
+      if (!legalMoves || legalMoves.length === 0) {
+        setSelectedSquare(null);
+        setOptionSquares({});
+        return;
+      }
+
+      setSelectedSquare(square);
+
+      const highlights = {
+        [square]: {
+          backgroundColor: 'rgba(245, 158, 11, 0.45)',
+          boxShadow: 'inset 0 0 0 2px #F59E0B'
+        }
+      };
+
+      legalMoves.forEach((m) => {
+        const isCapture = Boolean(m.captured) || (m.flags && (m.flags.includes('c') || m.flags.includes('e')));
+        highlights[m.to] = {
+          background: isCapture
+            ? 'radial-gradient(circle, rgba(239, 68, 68, 0.5) 25%, transparent 26%)'
+            : 'radial-gradient(circle, rgba(245, 158, 11, 0.6) 22%, transparent 23%)',
+          borderRadius: '50%'
+        };
+      });
+
+      setOptionSquares(highlights);
+    } catch {
+      setSelectedSquare(null);
+      setOptionSquares({});
+    }
+  };
+
+  // Click-to-move square handler
+  const onSquareClick = (square) => {
+    if (isSolved || isRevealing) return;
+
+    const currentTurn = game.turn();
+    const pieceOnSquare = game.get(square);
+
+    // Case 1: A square is already selected
+    if (selectedSquare) {
+      // 1a: Clicked same square -> deselect
+      if (selectedSquare === square) {
+        setSelectedSquare(null);
+        setOptionSquares({});
+        return;
+      }
+
+      // 1b: Clicked another piece of the active player -> switch selection
+      if (pieceOnSquare && pieceOnSquare.color === currentTurn) {
+        showLegalMovesForSquare(square);
+        return;
+      }
+
+      // 1c: Clicked destination square -> attempt move
+      makeUserMove(selectedSquare, square);
+      setSelectedSquare(null);
+      setOptionSquares({});
+      return;
+    }
+
+    // Case 2: No piece selected yet
+    if (pieceOnSquare && pieceOnSquare.color === currentTurn) {
+      showLegalMovesForSquare(square);
+    }
+  };
+
+  // Right-click to cancel selection
+  const onSquareRightClick = () => {
+    setSelectedSquare(null);
+    setOptionSquares({});
+  };
+
+  // Only allow dragging active turn pieces
+  const isDraggablePiece = ({ piece }) => {
+    if (isSolved || isRevealing) return false;
+    return piece && piece[0] === game.turn();
   };
 
   // Reveal solution step-by-step
@@ -339,6 +452,8 @@ export default function TrainingWorkspace({
     setMoveIndex(0);
     setDisplayHint('');
     setHighlightSquares({});
+    setSelectedSquare(null);
+    setOptionSquares({});
     setIsRevealing(false);
     setIsSolved(false);
     setFeedback(null);
@@ -381,7 +496,7 @@ export default function TrainingWorkspace({
   const activeTheme = BOARD_THEMES[selectedTheme] || BOARD_THEMES['classic-wood'];
 
   return (
-    <div className="max-w-7xl mx-auto px-4 py-4 lg:py-6 animate-fadeIn">
+    <div className="max-w-7xl mx-auto px-4 py-4 lg:py-6">
       
       {/* Top Header Bar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 mb-4 border-b border-brand-border">
@@ -473,20 +588,28 @@ export default function TrainingWorkspace({
               </span>
             </div>
             <span className="text-xs font-mono text-slate-400">
-              Flip [F] • Hint [Space]
+              Drag or Click • Flip [F] • Hint [Space]
             </span>
           </div>
 
-          <div className="w-full max-w-[540px] aspect-square rounded-2xl overflow-hidden shadow-2xl border-4 border-slate-800/90 ring-1 ring-white/10 relative bg-slate-950">
+          <div
+            ref={boardContainerRef}
+            className="w-full max-w-[540px] aspect-square rounded-2xl overflow-hidden shadow-2xl border-4 border-slate-800/90 ring-1 ring-white/10 relative bg-slate-950"
+          >
             <Chessboard
+              boardWidth={boardWidth}
               position={game.fen()}
               onPieceDrop={onDrop}
+              onSquareClick={onSquareClick}
+              onSquareRightClick={onSquareRightClick}
               boardOrientation={boardOrientation}
               customDarkSquareStyle={activeTheme.customDarkSquareStyle}
               customLightSquareStyle={activeTheme.customLightSquareStyle}
-              customSquareStyles={highlightSquares}
+              customSquareStyles={{ ...highlightSquares, ...optionSquares }}
               animationDuration={250}
               arePiecesDraggable={!isSolved && !isRevealing}
+              isDraggablePiece={isDraggablePiece}
+              autoPromoteToQueen={true}
             />
           </div>
         </div>

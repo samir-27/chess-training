@@ -1,4 +1,3 @@
-import React from 'react';
 import { Menu, X, Flame, Wand2 } from 'lucide-react';
 import UserAccountCard from './UserAccountCard.jsx';
 

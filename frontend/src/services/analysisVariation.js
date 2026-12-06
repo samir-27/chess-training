@@ -59,15 +59,35 @@ export function getVariationMoveList(variation) {
 }
 
 export function playVariationMove(variation, moveInput) {
+  if (!variation || !moveInput) return null;
+
+  let normalizedMove;
+  if (typeof moveInput === 'string') {
+    try {
+      normalizedMove = uciToMove(moveInput.trim());
+    } catch {
+      return null;
+    }
+  } else if (typeof moveInput === 'object' && moveInput.from && moveInput.to) {
+    normalizedMove = {
+      from: moveInput.from,
+      to: moveInput.to,
+      ...(moveInput.promotion ? { promotion: moveInput.promotion } : {})
+    };
+  } else {
+    return null;
+  }
+
   const chess = getVariationPosition(variation);
   const isLegal = chess.moves({ verbose: true }).some((move) =>
-    move.from === moveInput.from &&
-    move.to === moveInput.to &&
-    (move.promotion || undefined) === (moveInput.promotion || undefined)
+    move.from === normalizedMove.from &&
+    move.to === normalizedMove.to &&
+    (move.promotion || undefined) === (normalizedMove.promotion || undefined)
   );
   if (!isLegal) return null;
 
-  const move = chess.move(moveInput);
+  const move = chess.move(normalizedMove);
+  if (!move) return null;
 
   const uci = `${move.from}${move.to}${move.promotion || ''}`;
   const moves = [...variation.moves.slice(0, variation.cursor), uci];
@@ -155,7 +175,7 @@ export function extractMovesFromLine(fen, line) {
 
   for (const rawToken of tokens) {
     if (!rawToken || typeof rawToken !== 'string') continue;
-    const token = rawToken.replace(/^\d+[\.\s]+/, '').replace(/[\?!#\+]+$/, '').trim();
+    const token = rawToken.replace(/^\d+[.\s]+/, '').replace(/[?!#+]+$/, '').trim();
     if (!token) continue;
 
     let executedMove = null;
@@ -168,26 +188,32 @@ export function extractMovesFromLine(fen, line) {
           to: uciLower.slice(2, 4),
           ...(uciLower[4] ? { promotion: uciLower[4] } : {})
         });
-      } catch {}
+      } catch {
+        // Ignore invalid move
+      }
     }
 
     if (!executedMove) {
       try {
         executedMove = chess.move(token);
-      } catch {}
+      } catch {
+        // Ignore invalid move
+      }
     }
 
     if (!executedMove) {
       const legalMoves = chess.moves({ verbose: true });
       const matched = legalMoves.find(
         (m) => m.san === token ||
-               m.san.replace(/[\+#]/, '') === token ||
+               m.san.replace(/[+#]/, '') === token ||
                (m.from + m.to + (m.promotion || '')) === token.toLowerCase()
       );
       if (matched) {
         try {
           executedMove = chess.move(matched);
-        } catch {}
+        } catch {
+          // Ignore invalid move
+        }
       }
     }
 

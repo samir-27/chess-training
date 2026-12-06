@@ -1,20 +1,10 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   Activity,
-  Sparkles,
   Globe,
   ClipboardPaste,
   Upload,
-  Play,
-  Loader2,
-  Calendar,
-  Clock,
-  User,
-  AlertCircle,
-  Search,
-  Filter,
-  Link as LinkIcon,
-  ChevronDown
+  AlertCircle
 } from 'lucide-react';
 import {
   analyzePgnGame,
@@ -223,10 +213,14 @@ export default function GameAnalysisView({
         }
       }, {
         signal: controller.signal,
-        depth: STOCKFISH_SEARCH.depth,
+        depth: STOCKFISH_SEARCH.fastDepth,
+        deepDepth: STOCKFISH_SEARCH.depth,
         threads: STOCKFISH_SEARCH.threads,
         hashMb: STOCKFISH_SEARCH.hashMb,
-        multiPv: STOCKFISH_SEARCH.defaultMultiPv || 2
+        multiPv: STOCKFISH_SEARCH.fastMultiPv,
+        timeLimitMs: STOCKFISH_SEARCH.fastTimeLimitMs,
+        maxDeepPositions: 6,
+        skipBookSearch: true
       });
 
       if (analysisRunRef.current === runId) {
@@ -256,21 +250,29 @@ export default function GameAnalysisView({
           }).catch(() => {});
         }
 
-        if (analysisId) {
+        let persistedId = analysisId;
+        if (!analysisId) {
           const headers = result.headers || {};
           const title = `${headers.white || 'White'} vs ${headers.black || 'Black'}${headers.date ? ` · ${headers.date}` : ''}`;
-          createAnalysis({ title, pgn: cleanPgn, report: result, selectedPly: 0 })
-            .then(({ analysis }) => onAnalysisCreated?.(analysis.id))
-            .catch(() => {});
+          try {
+            const { analysis } = await createAnalysis({ title, pgn: cleanPgn, report: result, selectedPly: 0 });
+            if (analysisRunRef.current !== runId) return;
+            if (analysis?.id) {
+              persistedId = analysis.id;
+              onAnalysisCreated?.(analysis.id);
+            }
+          } catch {
+            // Persistence failure is non-fatal; analysis remains interactive in memory
+          }
         }
 
         if (candidates.length) {
-          generateAnalysisCommentary(analysisId, cleanPgn, result)
+          generateAnalysisCommentary(persistedId, cleanPgn, result)
             .then((entries) => {
               if (analysisRunRef.current !== runId) return;
               if (entries?.length) {
                 setCommentary(entries);
-                if (analysisId) saveLocalCommentary(analysisId, entries);
+                if (persistedId) saveLocalCommentary(persistedId, entries);
               }
             })
             .catch(() => {});

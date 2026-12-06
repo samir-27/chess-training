@@ -1,16 +1,13 @@
-import React from 'react';
 import {
   Sparkles,
   Zap,
   Activity,
   ShieldCheck,
   Cpu,
-  RotateCw,
   Trophy,
   Flame,
   CheckCircle2,
-  ArrowRight,
-  BookOpen
+  ArrowRight
 } from 'lucide-react';
 
 export default function AboutAppView({ onNavigateWoodpecker, onNavigateAnalysis }) {

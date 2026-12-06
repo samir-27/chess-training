@@ -525,7 +525,9 @@ function registerSequence(eco, name, movesStr) {
     existing.eco = eco;
     existing.name = name;
     OPENING_BOOK.set(finalKey, existing);
-  } catch {}
+  } catch {
+    // Ignore invalid book sequence
+  }
 }
 
 const CANONICAL_OPENING_SEQUENCES = [
@@ -747,7 +749,9 @@ export function isOpeningBookMove(chessBefore, movePlayed, plyIndex) {
       try {
         const testM = new Chess().move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] });
         if (testM) executedSan = testM.san;
-      } catch {}
+      } catch {
+        // Ignore parsing error
+      }
     }
     if (!startMoves.has(executedSan)) return null;
   }
@@ -769,7 +773,9 @@ export function isOpeningBookMove(chessBefore, movePlayed, plyIndex) {
         };
       }
     }
-  } catch {}
+  } catch {
+    // Ignore invalid candidate move
+  }
 
   // 3. Fallback to existing OPENING_BOOK Map
   const bookEntry = lookupBookPosition(fen);
@@ -794,7 +800,9 @@ export function isOpeningBookMove(chessBefore, movePlayed, plyIndex) {
           name = nextBook.name;
         }
       }
-    } catch {}
+    } catch {
+      // Ignore invalid submove
+    }
 
     return {
       isBook: true,

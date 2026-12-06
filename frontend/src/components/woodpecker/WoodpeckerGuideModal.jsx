@@ -1,5 +1,4 @@
-import React from 'react';
-import { BookOpen, X, Sparkles, Trophy, Brain, Clock, ShieldCheck } from 'lucide-react';
+import { BookOpen, X, Sparkles, Trophy, Brain } from 'lucide-react';
 
 export default function WoodpeckerGuideModal({ isOpen, onClose }) {
   if (!isOpen) return null;

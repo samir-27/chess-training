@@ -306,7 +306,7 @@ class StorageService {
       id: `cycle-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       cycleNumber,
       courseId,
-      name: `Cycle ${cycleNumber}`,
+      name: (typeof name === 'string' && name.trim()) ? name.trim() : `Cycle ${cycleNumber}`,
       targetDays: finalDays,
       targetDaily: Math.ceil(finalPuzzleIds.length / finalDays),
       puzzleIds: finalPuzzleIds,
