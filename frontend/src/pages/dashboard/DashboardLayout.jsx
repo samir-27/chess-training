@@ -23,10 +23,12 @@ import WoodpeckerPage from '../woodpecker/WoodpeckerPage.jsx';
 import GameAnalysisPage from '../gameanalysis/GameAnalysisPage.jsx';
 import SettingPage from '../setting/SettingPage.jsx';
 import AboutPage from '../about/AboutPage.jsx';
+import WeaknessInsightsPanel from '../../components/analysis/WeaknessInsightsPanel.jsx';
 
 function getActiveTab(pathname) {
   if (pathname === '/' || pathname === '/dashboard' || pathname === '/home') return 'home';
   if (pathname.startsWith('/woodpecker') || pathname.startsWith('/training')) return 'woodpecker';
+  if (pathname.startsWith('/insights') || pathname.startsWith('/weaknesses')) return 'insights';
   if (pathname.startsWith('/analysis') || pathname.startsWith('/gameanalysis') || pathname.startsWith('/history')) return 'gameanalysis';
   if (pathname.startsWith('/about')) return 'about_app';
   if (pathname.startsWith('/setting')) return 'setting';
@@ -353,6 +355,26 @@ export default function DashboardLayout() {
             />
             <Route path="/gameanalysis" element={<Navigate to="/analysis" replace />} />
             <Route path="/history" element={<Navigate to="/analysis" replace />} />
+            <Route path="/weaknesses" element={<Navigate to="/insights" replace />} />
+            <Route
+              path="/insights"
+              element={
+                <WeaknessInsightsPanel
+                  savedChessComUsername={user?.chessComUsername || ''}
+                  onNavigateAnalysis={() => navigate('/analysis')}
+                  onOpenWoodpeckerPuzzle={(puzzleId) => {
+                    const course = storage.getCourseById('course-woodpecker-method');
+                    const chapter = course?.chapters?.[0];
+                    const lesson = chapter?.lessons?.find((l) => l.id === puzzleId) || chapter?.lessons?.[0];
+                    if (course && chapter && lesson) {
+                      handleStartTraining({ course, chapter, lesson, cycleId: null });
+                    } else {
+                      navigate('/woodpecker');
+                    }
+                  }}
+                />
+              }
+            />
 
             <Route path="/settings" element={<SettingPage />} />
             <Route path="/setting" element={<Navigate to="/settings" replace />} />

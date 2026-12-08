@@ -37,13 +37,61 @@ import AnalysisCoachBanner, {
   writeMoveCoachCache
 } from './board/AnalysisCoachBanner.jsx';
 import AnalysisSettingsModal from './board/AnalysisSettingsModal.jsx';
+import AnalysisTacticalOverlay from './board/AnalysisTacticalOverlay.jsx';
+import AnalysisCriticalMoments from './board/AnalysisCriticalMoments.jsx';
+import { buildComprehensiveReport } from '../../services/gameAnalysisEngine.js';
+
+const BOARD_THEME_KEY = 'chess_board_theme_v1';
+const BOARD_THEMES = {
+  'steel-blue': {
+    dark: '#4B7399',
+    light: '#EAE9D2',
+    lastFrom: 'rgba(16, 185, 129, 0.36)',
+    lastTo: 'rgba(16, 185, 129, 0.50)'
+  },
+  'classic-wood': {
+    dark: '#b58863',
+    light: '#f0d9b5',
+    lastFrom: 'rgba(250, 204, 21, 0.35)',
+    lastTo: 'rgba(250, 204, 21, 0.45)'
+  }
+};
 
 // Custom Hooks
 import { useAnalysisEngine } from './hooks/useAnalysisEngine.js';
 import { useBoardInteraction } from './hooks/useBoardInteraction.js';
 
+function resolveAutoOrientation(headers = {}, savedChessComUsername = '') {
+  const candidates = new Set();
+  const addRaw = (raw) => {
+    if (!raw) return;
+    String(raw)
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+      .forEach((s) => candidates.add(s));
+  };
+  addRaw(savedChessComUsername);
+  try {
+    addRaw(localStorage.getItem('chess_weakness_usernames_v1'));
+  } catch {
+    // Ignore storage errors
+  }
+
+  if (candidates.size === 0) return 'white';
+
+  const whiteName = String(headers.white || headers.White || '').trim().toLowerCase();
+  const blackName = String(headers.black || headers.Black || '').trim().toLowerCase();
+  const matchesWhite = Boolean(whiteName && candidates.has(whiteName));
+  const matchesBlack = Boolean(blackName && candidates.has(blackName));
+
+  if (matchesBlack && !matchesWhite) return 'black';
+  return 'white';
+}
+
 export default function InteractiveAnalysisBoard({
   analysisResult,
+  savedChessComUsername = '',
   currentPly,
   onSelectOriginalPly,
   initialVariation = null,
@@ -56,11 +104,43 @@ export default function InteractiveAnalysisBoard({
 }) {
   const positions = analysisResult?.positions || [];
   const headers = analysisResult?.headers || {};
-  const [activeSideTab, setActiveSideTab] = useState('report'); // 'report' | 'analysis'
-  const [orientation, setOrientation] = useState('white');
+  const [activeSideTab, setActiveSideTab] = useState('report'); // 'report' | 'critical-moments' | 'analysis'
+  const [orientation, setOrientation] = useState(() =>
+    resolveAutoOrientation(analysisResult?.headers, savedChessComUsername)
+  );
+
+  useEffect(() => {
+    setOrientation(resolveAutoOrientation(headers, savedChessComUsername));
+  }, [analysisResult?.id, analysisResult?.sourcePgn, headers.white, headers.black, savedChessComUsername]);
+
+  const comprehensiveReport = useMemo(() => {
+    if (analysisResult?.comprehensive) return analysisResult.comprehensive;
+    if (positions.length > 1 && positions.some((p) => p.ply > 0 && p.score !== null)) {
+      return buildComprehensiveReport({ ...analysisResult, positions });
+    }
+    return null;
+  }, [analysisResult, positions]);
+  const criticalMoments = comprehensiveReport?.criticalMoments || [];
   const [showSettings, setShowSettings] = useState(false);
   const [showBestMoveArrow, setShowBestMoveArrow] = useState(true);
   const [soundEnabled, setSoundEnabled] = useState(true);
+  const [boardTheme, setBoardTheme] = useState(() => {
+    try {
+      const saved = localStorage.getItem(BOARD_THEME_KEY);
+      return saved && BOARD_THEMES[saved] ? saved : 'steel-blue';
+    } catch {
+      return 'steel-blue';
+    }
+  });
+  const handleChangeBoardTheme = useCallback((nextTheme) => {
+    if (!BOARD_THEMES[nextTheme]) return;
+    setBoardTheme(nextTheme);
+    try {
+      localStorage.setItem(BOARD_THEME_KEY, nextTheme);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
   const [copyToast, setCopyToast] = useState('');
   const [boardWidth, setBoardWidth] = useState(460);
   const [frozenLine, setFrozenLine] = useState(null);
@@ -106,12 +186,12 @@ export default function InteractiveAnalysisBoard({
       const windowW = window.innerWidth;
       const windowH = window.innerHeight;
       const isDesktop = windowW >= 1024;
-      // Reserve space for vertical eval bar (20px), gap (10px), and board borders (8px)
-      const availableBoardW = Math.max(280, containerW - 38);
+      // Reserve space for vertical eval bar (28px), gap (10px), and board borders (8px + 2px ring)
+      const availableBoardW = Math.max(260, containerW - 48);
       // Reserve space for top/bottom player cards (~110px) and outer padding (~35px)
-      const maxAvailableH = isDesktop ? Math.max(280, windowH - 145) : Math.max(280, windowH - 220);
+      const maxAvailableH = isDesktop ? Math.max(280, windowH - 145) : Math.max(260, windowH - 220);
       const cap = isDesktop ? 720 : 480;
-      const size = Math.round(Math.max(280, Math.min(availableBoardW, maxAvailableH, cap)));
+      const size = Math.round(Math.max(260, Math.min(availableBoardW, maxAvailableH, cap)));
       setBoardWidth((prev) => (prev === size ? prev : size));
     };
 
@@ -282,12 +362,28 @@ export default function InteractiveAnalysisBoard({
 
     const currentPos = positions[variation.cursor];
     if (currentPos) {
+      const beforePos = positions[variation.cursor - 1];
+      const secondLine = beforePos?.lines?.[1];
+      const playedMotifs = comprehensiveReport?.tacticalSummary?.motifsPlayed
+        ?.find((entry) => entry.ply === variation.cursor)?.motifDetails || [];
+      const missedMotifs = comprehensiveReport?.tacticalSummary?.motifsMissed
+        ?.find((entry) => entry.ply === variation.cursor)?.motifDetails || [];
       const fallback = createCommentaryFallback({
         ply: currentPos.ply,
         moveNumber: currentPos.moveNumber,
         isWhite: currentPos.isWhite,
+        classification: currentPos.classification,
         cpLoss: currentPos.cpLoss,
+        playedMove: { san: currentPos.san, uci: currentPos.uci },
         bestMove: currentPos.bestMove || { san: 'N/A' },
+        fenAfter: currentPos.fen,
+        refutationLine: (currentPos.lines?.[0]?.continuationSan || []).slice(0, 5),
+        bestLine: (beforePos?.lines?.[0]?.continuationSan || []).slice(0, 5),
+        secondBestLine: secondLine ? {
+          san: secondLine.continuationSan?.[0] || secondLine.san || null,
+          moves: (secondLine.continuationSan || []).slice(0, 4)
+        } : null,
+        motifDetails: [...playedMotifs, ...missedMotifs],
         verifiedFindings: {
           missedWinningMate: currentPos.missedTactic,
           hangingPieces: currentPos.hangingPieces || [],
@@ -300,6 +396,39 @@ export default function InteractiveAnalysisBoard({
   }, [isAnalyzing, analysisProgress, frozenLine, variation.cursor, commentary, positions]);
 
   const currentPos = isOriginalPosition ? positions[variation.cursor] : null;
+  const playedMotifDetails = useMemo(() => {
+    if (!isOriginalPosition || frozenLine || variation.cursor <= 0) return [];
+    const comp = analysisResult?.comprehensive;
+    const list = comp?.tacticalSummary?.motifsPlayed || comp?.tacticalMotifs?.motifsPlayed;
+    if (!Array.isArray(list)) return [];
+    const entry = list.find((m) => m.ply === variation.cursor);
+    return Array.isArray(entry?.motifDetails) ? entry.motifDetails : [];
+  }, [isOriginalPosition, frozenLine, variation.cursor, analysisResult]);
+  const currentCoachContext = useMemo(() => {
+    if (isAnalyzing) return null;
+    try {
+      return buildCoachContext({
+        analysisResult,
+        ply: variation.cursor,
+        fen,
+        isExploratoryBranch: !isOriginalPosition,
+        currentEvaluation
+      });
+    } catch {
+      return null;
+    }
+  }, [isAnalyzing, analysisResult, variation.cursor, fen, isOriginalPosition, currentEvaluation]);
+
+  const currentBestMoveSan = currentCoachContext?.focusedPosition?.bestMove?.san
+    || currentCoachContext?.focusedPosition?.topCandidates?.[0]?.movesSan?.[0]
+    || currentPos?.bestMove?.san
+    || null;
+  const currentMotifs = useMemo(() => {
+    const vm = currentCoachContext?.focusedPosition?.verifiedMotifs;
+    if (!vm) return [];
+    return [...new Set([...(vm.played || []), ...(vm.missed || [])])];
+  }, [currentCoachContext]);
+
   const coachCacheKey = useMemo(() => buildMoveCoachCacheKey({
     analysisId: analysisResult?.id || `${headers.White || headers.white || 'W'}-${headers.Black || headers.black || 'B'}-${positions.length}`,
     ply: variation.cursor,
@@ -449,6 +578,8 @@ export default function InteractiveAnalysisBoard({
     setTimeout(() => setCopyToast(''), 2500);
   };
 
+  const activeTheme = BOARD_THEMES[boardTheme] || BOARD_THEMES['steel-blue'];
+
   // Last move square highlights
   const lastMoveHighlight = useMemo(() => {
     if (!variation.cursor || !variation.moves[variation.cursor - 1]) return {};
@@ -456,10 +587,10 @@ export default function InteractiveAnalysisBoard({
     const from = uci.slice(0, 2);
     const to = uci.slice(2, 4);
     return {
-      [from]: { backgroundColor: 'rgba(250, 204, 21, 0.35)' },
-      [to]: { backgroundColor: 'rgba(250, 204, 21, 0.45)' }
+      [from]: { backgroundColor: activeTheme.lastFrom },
+      [to]: { backgroundColor: activeTheme.lastTo }
     };
-  }, [variation]);
+  }, [variation, activeTheme]);
 
   // Subline exploration handler
   const handleExploreLine = (line, extracted, stepIndex = 0) => {
@@ -512,27 +643,39 @@ export default function InteractiveAnalysisBoard({
 
             {/* Chessboard Area */}
             <div
-              className="overflow-hidden rounded-2xl border-4 border-slate-800/90 ring-1 ring-white/10 bg-[#b58863] shadow-2xl relative"
-              style={{ width: boardWidth, height: boardWidth }}
+              data-testid="chessboard-frame"
+              data-board-theme={boardTheme}
+              className="shrink-0 overflow-hidden rounded-2xl border-4 border-[#242424] ring-1 ring-white/10 shadow-2xl"
+              style={{ backgroundColor: activeTheme.dark }}
             >
-              <Chessboard
-                position={fen}
-                boardWidth={boardWidth}
-                boardOrientation={orientation}
-                arePiecesDraggable={engineEnabled && !isAnalyzing && !chess.isGameOver()}
-                isDraggablePiece={isDraggablePiece}
-                autoPromoteToQueen={true}
-                customDarkSquareStyle={{ backgroundColor: '#b58863' }}
-                customLightSquareStyle={{ backgroundColor: '#f0d9b5' }}
-                customSquareStyles={{ ...lastMoveHighlight, ...optionSquares }}
-                customArrows={showBestMoveArrow && currentEvaluation?.bestMoveUci
-                  ? [[currentEvaluation.bestMoveUci.slice(0, 2), currentEvaluation.bestMoveUci.slice(2, 4), '#10b981']]
-                  : []}
-                onPieceDrop={onPieceDrop}
-                onSquareClick={onSquareClick}
-                onSquareRightClick={onSquareRightClick}
-                animationDuration={120}
-              />
+              <div className="relative" style={{ width: boardWidth, height: boardWidth }}>
+                <Chessboard
+                  position={fen}
+                  boardWidth={boardWidth}
+                  boardOrientation={orientation}
+                  arePiecesDraggable={engineEnabled && !isAnalyzing && !chess.isGameOver()}
+                  isDraggablePiece={isDraggablePiece}
+                  autoPromoteToQueen={true}
+                  customDarkSquareStyle={{ backgroundColor: activeTheme.dark }}
+                  customLightSquareStyle={{ backgroundColor: activeTheme.light }}
+                  customSquareStyles={{ ...lastMoveHighlight, ...optionSquares }}
+                  customArrows={showBestMoveArrow && currentEvaluation?.bestMoveUci
+                    ? [[currentEvaluation.bestMoveUci.slice(0, 2), currentEvaluation.bestMoveUci.slice(2, 4), '#10b981']]
+                    : []}
+                  onPieceDrop={onPieceDrop}
+                  onSquareClick={onSquareClick}
+                  onSquareRightClick={onSquareRightClick}
+                  animationDuration={120}
+                />
+                <AnalysisTacticalOverlay
+                  boardWidth={boardWidth}
+                  orientation={orientation}
+                  motifDetails={playedMotifDetails}
+                  destinationSquare={isOriginalPosition && !frozenLine ? (currentPos?.to || null) : null}
+                  classification={isOriginalPosition && !frozenLine ? (currentPos?.classification || null) : null}
+                  showClassificationBadge={Boolean(isOriginalPosition && !frozenLine && variation.cursor > 0 && currentPos?.classification)}
+                />
+              </div>
             </div>
           </div>
 
@@ -602,18 +745,20 @@ export default function InteractiveAnalysisBoard({
             onToggleBestMoveArrow={() => setShowBestMoveArrow(!showBestMoveArrow)}
             soundEnabled={soundEnabled}
             onToggleSound={() => setSoundEnabled(!soundEnabled)}
+            boardTheme={boardTheme}
+            onChangeBoardTheme={handleChangeBoardTheme}
             depth={depth}
             onChangeDepth={setDepth}
             multiPv={multiPv}
             onChangeMultiPv={setMultiPv}
           />
 
-          {/* Two Main Tabs: Report | Analysis */}
-          <div className="grid grid-cols-2 gap-1 p-1 mb-2.5 bg-[#131313] rounded-[11px] border border-[#1A1A1A] shadow-[0_2px_3px_0_#0000008C_inset,0_1px_0_0_#FFFFFF0B] text-xs font-semibold text-center">
+          {/* Three Main Tabs: Report | Critical Moments | Analysis */}
+          <div className="grid grid-cols-3 gap-1 p-1 mb-2.5 bg-[#131313] rounded-[11px] border border-[#1A1A1A] shadow-[0_2px_3px_0_#0000008C_inset,0_1px_0_0_#FFFFFF0B] text-xs font-semibold text-center">
             <button
               type="button"
               onClick={() => setActiveSideTab('report')}
-              className={`py-2 rounded-[9px] transition-all cursor-pointer ${
+              className={`py-2 px-1 rounded-[9px] transition-all cursor-pointer truncate ${
                 activeSideTab === 'report'
                   ? 'bg-[#262626] text-[#FBBF24] border border-[#FBBF24]/40 shadow'
                   : 'text-[#A3A3A3] hover:text-white'
@@ -623,8 +768,22 @@ export default function InteractiveAnalysisBoard({
             </button>
             <button
               type="button"
+              onClick={() => setActiveSideTab('critical-moments')}
+              className={`py-2 px-1 rounded-[9px] transition-all cursor-pointer flex items-center justify-center gap-1 min-w-0 ${
+                activeSideTab === 'critical-moments'
+                  ? 'bg-[#262626] text-[#FBBF24] border border-[#FBBF24]/40 shadow'
+                  : 'text-[#A3A3A3] hover:text-white'
+              }`}
+            >
+              <span className="truncate">Critical Moments</span>
+              <span className="px-1.5 py-0.2 rounded-full bg-[#171717] border border-[#333333] text-[10px] font-mono text-[#D4D4D4] shrink-0">
+                {criticalMoments.length}
+              </span>
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveSideTab('analysis')}
-              className={`py-2 rounded-[9px] transition-all cursor-pointer ${
+              className={`py-2 px-1 rounded-[9px] transition-all cursor-pointer truncate ${
                 activeSideTab === 'analysis'
                   ? 'bg-[#262626] text-[#FBBF24] border border-[#FBBF24]/40 shadow'
                   : 'text-[#A3A3A3] hover:text-white'
@@ -646,6 +805,8 @@ export default function InteractiveAnalysisBoard({
             coachTakeaway={liveCoachEntry?.takeaway || null}
             coachSource={liveCoachEntry?.source || 'stockfish'}
             coachLoading={coachLoading}
+            bestMoveSan={currentBestMoveSan}
+            motifs={currentMotifs}
           />
 
           {/* Middle Scrollable Section */}
@@ -664,12 +825,25 @@ export default function InteractiveAnalysisBoard({
                   gameOpening={gameOpening}
                   currentPly={variation.cursor}
                   isOriginalPosition={isOriginalPosition}
+                  isAnalyzing={isAnalyzing}
                   onSelectPly={handleSelectPly}
                 />
               </div>
             )}
 
-            {/* TAB 2: ANALYSIS */}
+            {/* TAB 2: CRITICAL MOMENTS */}
+            {activeSideTab === 'critical-moments' && (
+              <div className="space-y-3">
+                <AnalysisCriticalMoments
+                  moments={criticalMoments}
+                  currentPly={variation.cursor}
+                  isOriginalPosition={isOriginalPosition}
+                  onSelectPly={handleSelectPly}
+                />
+              </div>
+            )}
+
+            {/* TAB 3: ANALYSIS */}
             {activeSideTab === 'analysis' && (
               <div className="space-y-3">
                 <AnalysisEngineLines

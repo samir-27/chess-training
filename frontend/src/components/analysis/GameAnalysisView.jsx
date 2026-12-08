@@ -4,7 +4,8 @@ import {
   Globe,
   ClipboardPaste,
   Upload,
-  AlertCircle
+  AlertCircle,
+  Download
 } from 'lucide-react';
 import {
   analyzePgnGame,
@@ -14,7 +15,6 @@ import { STOCKFISH_SEARCH } from '../../services/stockfishEngine.js';
 import { createCommentaryFallback, selectCommentaryCandidates } from '../../services/moveCommentary.js';
 import {
   createAnalysis,
-  generateAnalysisCommentary,
   loadAnalysis,
   saveLocalCommentary,
   saveAnalysisResume
@@ -29,6 +29,7 @@ import InteractiveAnalysisBoard from './InteractiveAnalysisBoard.jsx';
 import ChessComImportPanel from './ChessComImportPanel.jsx';
 import PgnPastePanel from './PgnPastePanel.jsx';
 import PgnUploadPanel from './PgnUploadPanel.jsx';
+import BatchImportModal from './BatchImportModal.jsx';
 
 // Quick master sample games for testing
 const SAMPLE_GAMES = {
@@ -96,6 +97,7 @@ export default function GameAnalysisView({
   const fileInputRef = useRef(null);
 
   // Analysis engine state
+  const [showBatchImport, setShowBatchImport] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisProgress, setAnalysisProgress] = useState(0);
   const [analysisResult, setAnalysisResult] = useState(null);
@@ -214,7 +216,8 @@ export default function GameAnalysisView({
       }, {
         signal: controller.signal,
         depth: STOCKFISH_SEARCH.fastDepth,
-        deepDepth: STOCKFISH_SEARCH.depth,
+        deepDepth: STOCKFISH_SEARCH.deepDepth,
+        deepMultiPv: 2,
         threads: STOCKFISH_SEARCH.threads,
         hashMb: STOCKFISH_SEARCH.hashMb,
         multiPv: STOCKFISH_SEARCH.fastMultiPv,
@@ -266,16 +269,10 @@ export default function GameAnalysisView({
           }
         }
 
-        if (candidates.length) {
-          generateAnalysisCommentary(persistedId, cleanPgn, result)
-            .then((entries) => {
-              if (analysisRunRef.current !== runId) return;
-              if (entries?.length) {
-                setCommentary(entries);
-                if (persistedId) saveLocalCommentary(persistedId, entries);
-              }
-            })
-            .catch(() => {});
+        // Seed instant deterministic Stockfish commentary without burning Gemini quota upfront;
+        // on-demand Live Move Coach & Post-Game Summary call Gemini only when needed.
+        if (persistedId && fallbackCommentary.length) {
+          saveLocalCommentary(persistedId, fallbackCommentary);
         }
       }
     } catch (err) {
@@ -318,7 +315,17 @@ export default function GameAnalysisView({
         if (!active) return;
         setPgnInput(record.sourcePgn);
         setAnalysisResult(record.report);
-        setCurrentPly(record.selectedPly || 0);
+        const positionsLen = Array.isArray(record.report?.positions) ? record.report.positions.length : 0;
+        const rawPlyParam = typeof window !== 'undefined'
+          ? new URLSearchParams(window.location.search).get('ply')
+          : null;
+        const parsedPly = rawPlyParam !== null && /^\d+$/.test(rawPlyParam.trim())
+          ? Number.parseInt(rawPlyParam.trim(), 10)
+          : null;
+        const initialPly = parsedPly !== null && parsedPly >= 0 && parsedPly < positionsLen
+          ? parsedPly
+          : (record.selectedPly || 0);
+        setCurrentPly(initialPly);
         setCommentary(record.commentary || []);
         setInitialVariation(record.variation || null);
       })
@@ -380,6 +387,7 @@ export default function GameAnalysisView({
       {analysisResult ? (
         <InteractiveAnalysisBoard
           analysisResult={analysisResult}
+          savedChessComUsername={savedChessComUsername}
           currentPly={currentPly}
           onSelectOriginalPly={setCurrentPly}
           initialVariation={initialVariation}
@@ -401,18 +409,29 @@ export default function GameAnalysisView({
           <div className="glass-panel border border-brand-border rounded-3xl p-5 sm:p-7 space-y-4 shadow-2xl animate-fadeIn">
             
             {/* Header */}
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-2xl bg-amber-500/10 border border-amber-500/25 flex items-center justify-center text-amber-400 shrink-0 shadow-md">
-                <Activity size={20} />
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-2xl bg-amber-500/10 border border-amber-500/25 flex items-center justify-center text-amber-400 shrink-0 shadow-md">
+                  <Activity size={20} />
+                </div>
+                <div className="min-w-0">
+                  <h1 className="text-xl font-black text-white tracking-tight">
+                    Game Analysis
+                  </h1>
+                  <p className="text-xs text-slate-400">
+                    Select any game from Chess.com or paste PGN for instant Stockfish evaluation & move review.
+                  </p>
+                </div>
               </div>
-              <div>
-                <h1 className="text-xl font-black text-white tracking-tight">
-                  Game Analysis
-                </h1>
-                <p className="text-xs text-slate-400">
-                  Select any game from Chess.com or paste PGN for instant Stockfish evaluation & move review.
-                </p>
-              </div>
+              <button
+                type="button"
+                onClick={() => setShowBatchImport(true)}
+                data-testid="analysis-import-games-btn"
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-[12px] bg-[#242424] hover:bg-[#2C2C2C] border border-[#333333] hover:border-[#FBBF24]/50 text-xs font-semibold text-[#FBBF24] transition-colors cursor-pointer shrink-0"
+              >
+                <Download size={14} />
+                <span>Import Games</span>
+              </button>
             </div>
 
             {/* Error alerts */}
@@ -512,6 +531,16 @@ export default function GameAnalysisView({
           </div>
         </div>
       )}
+
+      <BatchImportModal
+        isOpen={showBatchImport}
+        onClose={() => setShowBatchImport(false)}
+        defaultUsername={savedChessComUsername || usernameInput}
+        onNavigateInsights={() => {
+          window.history.pushState({}, '', '/insights');
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        }}
+      />
 
     </div>
   );

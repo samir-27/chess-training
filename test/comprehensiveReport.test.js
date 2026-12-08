@@ -222,4 +222,152 @@ describe('Phase 3B Increment 1: Opening Analysis & Tactical Motif Services', () 
     assert.equal(incomplete.criticalMoments.length, 0);
   });
 
+  it('Tactical Motifs: emits exact verified motifDetails squares for Pin, Skewer, Fork, and Discovered Check, and rejects false positives', () => {
+    // 1. Absolute Pin: Bb5 pinning Nc6 to Ke8 (d6 moved so e8 diagonal is open)
+    const pinBoard = new Chess('r1bqkbnr/ppp2ppp/2np4/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 4');
+    const bb5Uci = 'f1b5';
+    const pinAfter = new Chess(pinBoard.fen());
+    pinAfter.move('Bb5');
+    const pinRes = analyzeTacticalMotifs([
+      { ply: 0, fen: pinBoard.fen() },
+      { ply: 1, moveNumber: 3, isWhite: true, san: 'Bb5', uci: bb5Uci, fen: pinAfter.fen(), isBook: false }
+    ]);
+    assert.equal(pinRes.motifsPlayed.length, 1);
+    assert.deepEqual(pinRes.motifsPlayed[0].motifDetails[0], {
+      type: 'pin',
+      attackerSquare: 'b5',
+      targetSquares: ['c6', 'e8'],
+      throughSquare: 'c6',
+      absolute: true
+    });
+
+    // 2. Skewer: Re1+ skewering Ke5 and Qe8
+    const skewerBefore = new Chess('4q3/8/8/4k3/8/8/8/3R2K1 w - - 0 1');
+    const skewerAfter = new Chess(skewerBefore.fen());
+    skewerAfter.move('Re1+');
+    const skewerRes = analyzeTacticalMotifs([
+      { ply: 0, fen: skewerBefore.fen() },
+      { ply: 1, moveNumber: 1, isWhite: true, san: 'Re1+', uci: 'd1e1', fen: skewerAfter.fen(), isBook: false }
+    ]);
+    assert.equal(skewerRes.motifsPlayed.length, 1);
+    assert.deepEqual(skewerRes.motifsPlayed[0].motifDetails[0], {
+      type: 'skewer',
+      attackerSquare: 'e1',
+      targetSquares: ['e5', 'e8'],
+      throughSquare: 'e5'
+    });
+
+    // 3. Fork: Nc7+ forking Ke8 and Ra8
+    const forkBefore = new Chess('r3k3/8/8/1N6/8/8/8/4K3 w - - 0 1');
+    const forkAfter = new Chess(forkBefore.fen());
+    forkAfter.move('Nc7+');
+    const forkRes = analyzeTacticalMotifs([
+      { ply: 0, fen: forkBefore.fen() },
+      { ply: 1, moveNumber: 1, isWhite: true, san: 'Nc7+', uci: 'b5c7', fen: forkAfter.fen(), isBook: false }
+    ]);
+    assert.equal(forkRes.motifsPlayed.length, 1);
+    const forkDetail = forkRes.motifsPlayed[0].motifDetails.find((d) => d.type === 'fork');
+    assert.equal(forkDetail.attackerSquare, 'c7');
+    assert.deepEqual([...forkDetail.targetSquares].sort(), ['a8', 'e8']);
+
+    // 4. Discovered Check: Ne5->d7+ revealing Re1 check on Ke8
+    const discBefore = new Chess('4k3/8/8/4N3/8/8/8/4R1K1 w - - 0 1');
+    const discAfter = new Chess(discBefore.fen());
+    discAfter.move('Nd7+');
+    const discRes = analyzeTacticalMotifs([
+      { ply: 0, fen: discBefore.fen() },
+      { ply: 1, moveNumber: 1, isWhite: true, san: 'Nd7+', uci: 'e5d7', fen: discAfter.fen(), isBook: false }
+    ]);
+    assert.equal(discRes.motifsPlayed.length, 1);
+    const discDetail = discRes.motifsPlayed[0].motifDetails.find((d) => d.type === 'discovered_check');
+    assert.deepEqual(discDetail, {
+      type: 'discovered_check',
+      attackerSquare: 'e1',
+      targetSquares: ['e8'],
+      vacatedSquare: 'e5'
+    });
+
+    // 5. False positive aligned pieces (Re7 defended by Kf6 in front of Be8: neither pin nor skewer) emits no motifDetails
+    const falseBefore = new Chess('4b3/4r3/5k2/8/8/8/8/3R2K1 w - - 0 1');
+    const falseAfter = new Chess(falseBefore.fen());
+    falseAfter.move('Re1');
+    const falseRes = analyzeTacticalMotifs([
+      { ply: 0, fen: falseBefore.fen() },
+      { ply: 1, moveNumber: 1, isWhite: true, san: 'Re1', uci: 'd1e1', fen: falseAfter.fen(), isBook: false }
+    ]);
+    assert.equal(falseRes.motifsPlayed.length, 0);
+  });
+
+  it('4-Layer Tactical Verification Filter: rejects unsound forks, defended-pawn "forks", pre-existing pins, and cosmetic PV alignments', () => {
+    // A. Unsound fork: Knight forks Qc7 & Re7 on d5, but c6 pawn captures it for free (and high cpLoss)
+    const unsoundBefore = new Chess('4k3/2q1r3/2p5/8/5N2/8/8/6K1 w - - 0 1');
+    const unsoundAfter = new Chess(unsoundBefore.fen());
+    unsoundAfter.move('Nd5');
+    const unsoundRes = analyzeTacticalMotifs([
+      { ply: 0, fen: unsoundBefore.fen() },
+      {
+        ply: 1,
+        moveNumber: 1,
+        isWhite: true,
+        san: 'Nd5',
+        uci: 'f4d5',
+        fen: unsoundAfter.fen(),
+        isBook: false,
+        cpLoss: 320,
+        classification: 'blunder'
+      }
+    ]);
+    assert.equal(unsoundRes.motifsPlayed.length, 0, 'Unsound knight fork captured by pawn must be rejected');
+
+    // B. Queen attacking two well-defended pawns is NOT a fork
+    const qpBefore = new Chess('4k3/4p3/3p1p2/8/8/8/4Q3/6K1 w - - 0 1');
+    const qpAfter = new Chess(qpBefore.fen());
+    qpAfter.move('Qe5');
+    const qpRes = analyzeTacticalMotifs([
+      { ply: 0, fen: qpBefore.fen() },
+      { ply: 1, moveNumber: 1, isWhite: true, san: 'Qe5', uci: 'e2e5', fen: qpAfter.fen(), isBook: false }
+    ]);
+    assert.equal(qpRes.motifsPlayed.length, 0, 'Queen attacking two defended pawns must not be flagged as a fork');
+
+    // C. Pre-existing pin not re-emitted on an unrelated move
+    const prePinStart = new Chess('r1bqkbnr/ppp2ppp/2np4/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 1 4');
+    const prePinBlack = new Chess(prePinStart.fen());
+    prePinBlack.move('a6'); // wait a6 attacks Bb5; use Be7 instead (unrelated move keeping pin? No, Be7 breaks? No, Nc6 is still pinned to Ke8! Wait: Bd7 breaks pin, Nf6 keeps Bb5->Nc6->Ke8!)
+    const prePinB = new Chess(prePinStart.fen());
+    prePinB.move('Nf6');
+    const prePinW = new Chess(prePinB.fen());
+    prePinW.move('O-O');
+    const prePinRes = analyzeTacticalMotifs([
+      { ply: 0, fen: prePinStart.fen() },
+      { ply: 1, moveNumber: 4, isWhite: false, san: 'Nf6', uci: 'g8f6', fen: prePinB.fen(), isBook: false },
+      { ply: 2, moveNumber: 5, isWhite: true, san: 'O-O', uci: 'e1g1', fen: prePinW.fen(), isBook: false }
+    ]);
+    const whitePins = prePinRes.motifsPlayed.filter((m) => m.side === 'white' && m.motifs.includes('pin'));
+    assert.equal(whitePins.length, 0, 'Pre-existing Bb5 pin must not be re-emitted on unrelated move O-O');
+
+    // D. Cosmetic alignment ignored by Stockfish PV with minimal eval change (< 100 cp)
+    const cosBefore = new Chess('r1bqkbnr/ppp2ppp/2np4/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 4');
+    const cosAfter = new Chess(cosBefore.fen());
+    cosAfter.move('Bb5');
+    const cosRes = analyzeTacticalMotifs([
+      { ply: 0, fen: cosBefore.fen(), score: 25 },
+      {
+        ply: 1,
+        moveNumber: 4,
+        isWhite: true,
+        san: 'Bb5',
+        uci: 'f1b5',
+        fen: cosAfter.fen(),
+        isBook: false,
+        scoreBefore: 25,
+        scoreAfter: 35,
+        cpLoss: 0,
+        classification: 'best',
+        // PV completely ignores c6/e8 and trades no material
+        pv: ['g8f6', 'e1g1', 'f8e7', 'd2d3']
+      }
+    ]);
+    assert.equal(cosRes.motifsPlayed.length, 0, 'Cosmetic pin ignored by PV with <100cp swing must be discarded');
+  });
+
 });

@@ -1,8 +1,10 @@
 /**
  * 404 handler for unmatched routes
  */
-export function notFoundHandler(_req, res) {
-  return res.status(404).json({ error: 'Not found.' });
+export function notFoundHandler(req, res) {
+  return res.status(404).json({
+    error: `API endpoint not found (${req.method} ${req.path}).`
+  });
 }
 
 /**

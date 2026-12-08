@@ -1,11 +1,20 @@
 import { fetchChessComRecentGames, fetchChessComGameById } from '../services/gameHistoryService.js';
+import { UpstreamApiError, MAX_BATCH_IMPORT_LIMIT } from '../services/lichessService.js';
 
 export async function getUserGames(req, res) {
-  const { username } = req.params;
-  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
-  const archive = typeof req.query.archive === 'string' && req.query.archive ? req.query.archive : null;
-  const data = await fetchChessComRecentGames(username, limit, archive);
-  return res.json(data);
+  try {
+    const { username } = req.params;
+    const limit = Math.min(MAX_BATCH_IMPORT_LIMIT, Math.max(1, parseInt(req.query.limit, 10) || 20));
+    const archive = typeof req.query.archive === 'string' && req.query.archive ? req.query.archive : null;
+    const timeClass = typeof req.query.timeClass === 'string' && req.query.timeClass ? req.query.timeClass : 'all';
+    const data = await fetchChessComRecentGames(username, limit, archive, { timeClass });
+    return res.json(data);
+  } catch (err) {
+    if (err instanceof UpstreamApiError || Number.isInteger(err?.statusCode)) {
+      return res.status(err.statusCode).json({ error: err.message });
+    }
+    return res.status(502).json({ error: err?.message || 'Failed to fetch Chess.com games.' });
+  }
 }
 
 export async function getGameByIdOrUrl(req, res) {

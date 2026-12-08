@@ -3,8 +3,8 @@ import { ChevronDown, ChevronUp, ArrowRight, Sparkles } from 'lucide-react';
 import { Classification, CLASSIFICATION_META, buildComprehensiveReport } from '../../../services/gameAnalysisEngine.js';
 import { MoveClassificationIcon } from './ClassificationBadge.jsx';
 import { formatEvaluation } from './AnalysisEvalBar.jsx';
-import AnalysisCriticalMoments from './AnalysisCriticalMoments.jsx';
 import AnalysisPhaseBreakdown from './AnalysisPhaseBreakdown.jsx';
+import AnalysisPostGameSummary from './AnalysisPostGameSummary.jsx';
 
 export default function AnalysisReportSummary({
   positions = [],
@@ -12,9 +12,10 @@ export default function AnalysisReportSummary({
   gameOpening = null,
   currentPly = 0,
   isOriginalPosition = true,
+  isAnalyzing = false,
   onSelectPly
 }) {
-  const [showClassifications, setShowClassifications] = useState(false);
+  const [showClassifications, setShowClassifications] = useState(true);
   const [showMoveReview, setShowMoveReview] = useState(false);
   const bookMovesCount = useMemo(() => {
     return positions.slice(1).filter((p) => p.classification === Classification.BOOK || p.isBook).length;
@@ -93,6 +94,11 @@ export default function AnalysisReportSummary({
 
   const topMoment = comprehensive?.criticalMoments?.[0] || null;
   const resolvedOpening = comprehensive?.opening || gameOpening;
+  const whiteName = analysisResult?.headers?.white || analysisResult?.headers?.White || 'White';
+  const blackName = analysisResult?.headers?.black || analysisResult?.headers?.Black || 'Black';
+  const estimatedRatings = analysisResult?.estimatedRatings || comprehensive?.estimatedRatings || null;
+  const whiteEstRating = estimatedRatings?.white ?? comprehensive?.summary?.players?.white?.estimatedRating ?? null;
+  const blackEstRating = estimatedRatings?.black ?? comprehensive?.summary?.players?.black?.estimatedRating ?? null;
 
   return (
     <div className="space-y-3">
@@ -115,16 +121,38 @@ export default function AnalysisReportSummary({
 
         <div className="grid grid-cols-2 gap-2 text-center">
           <div className="bg-[#131313] border border-[#1A1A1A] shadow-[0_2px_3px_0_#0000008C_inset,0_1px_0_0_#FFFFFF0B] py-2 px-3 rounded-[11px] flex flex-col items-center">
-            <span className="text-[10px] uppercase font-semibold text-[#A3A3A3]">White Accuracy</span>
+            <span className="text-[10px] uppercase font-semibold text-[#A3A3A3] truncate max-w-full" title={whiteName}>
+              {whiteName}
+            </span>
             <span className="font-mono font-bold text-lg text-white leading-tight mt-0.5">
               {whiteAccuracy === '—' ? '—' : `${whiteAccuracy}%`}
             </span>
+            {whiteEstRating != null && (
+              <span
+                className="text-[10px] font-mono text-[#FBBF24] mt-0.5"
+                title="Estimated Game Rating based on accuracy, ACPL, and opponent rating"
+                data-testid="est-game-rating-white"
+              >
+                Est. Rating {whiteEstRating}
+              </span>
+            )}
           </div>
           <div className="bg-[#131313] border border-[#1A1A1A] shadow-[0_2px_3px_0_#0000008C_inset,0_1px_0_0_#FFFFFF0B] py-2 px-3 rounded-[11px] flex flex-col items-center">
-            <span className="text-[10px] uppercase font-semibold text-[#A3A3A3]">Black Accuracy</span>
+            <span className="text-[10px] uppercase font-semibold text-[#A3A3A3] truncate max-w-full" title={blackName}>
+              {blackName}
+            </span>
             <span className="font-mono font-bold text-lg text-white leading-tight mt-0.5">
               {blackAccuracy === '—' ? '—' : `${blackAccuracy}%`}
             </span>
+            {blackEstRating != null && (
+              <span
+                className="text-[10px] font-mono text-[#FBBF24] mt-0.5"
+                title="Estimated Game Rating based on accuracy, ACPL, and opponent rating"
+                data-testid="est-game-rating-black"
+              >
+                Est. Rating {blackEstRating}
+              </span>
+            )}
           </div>
         </div>
 
@@ -153,15 +181,7 @@ export default function AnalysisReportSummary({
         )}
       </div>
 
-      {/* 2. Critical Moments Timeline (Open by default) */}
-      <AnalysisCriticalMoments
-        moments={comprehensive?.criticalMoments}
-        currentPly={currentPly}
-        isOriginalPosition={isOriginalPosition}
-        onSelectPly={onSelectPly}
-      />
-
-      {/* 3. Move Classifications (Collapsed by default, compact 2-column grid) */}
+      {/* 2. Move Classifications (Strictly 2 player-named columns) */}
       <div className="rounded-2xl bg-[#242424] border border-[#333333] p-2.5 text-xs">
         <button
           type="button"
@@ -179,26 +199,51 @@ export default function AnalysisReportSummary({
         </button>
 
         {showClassifications && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 mt-2.5 pt-2 border-t border-[#333333]">
-            {categories.map((row) => (
-              <div
-                key={row.key}
-                className="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-[11px] bg-[#131313] border border-[#1A1A1A]"
-              >
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <MoveClassificationIcon classification={row.cls} />
-                  <span className={`font-semibold text-[11px] truncate ${row.color}`}>{row.label}</span>
-                </div>
-                <div className="flex items-center gap-2 font-mono text-[11px] text-[#D4D4D4] shrink-0">
-                  <span title="White">{stats.white[row.key]}</span>
-                  <span className="text-[#525252]">/</span>
-                  <span title="Black">{stats.black[row.key]}</span>
-                </div>
-              </div>
-            ))}
+          <div className="mt-2.5 pt-2 border-t border-[#333333] overflow-x-auto">
+            <table className="w-full border-collapse table-fixed" data-testid="move-classifications-table">
+              <thead>
+                <tr className="text-[10px] uppercase tracking-wider text-[#A3A3A3] border-b border-[#333333]">
+                  <th className="text-left py-1.5 pr-2 font-semibold w-[46%]">Classification</th>
+                  <th className="text-right py-1.5 px-2 font-semibold w-[27%] truncate" title={whiteName}>
+                    {whiteName}
+                  </th>
+                  <th className="text-right py-1.5 pl-2 font-semibold w-[27%] truncate" title={blackName}>
+                    {blackName}
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {categories.map((row) => (
+                  <tr
+                    key={row.key}
+                    className="border-b border-[#1A1A1A] last:border-b-0 hover:bg-[#1A1A1A]/50 transition-colors"
+                  >
+                    <td className="py-1.5 pr-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <MoveClassificationIcon classification={row.cls} />
+                        <span className={`font-semibold text-[11px] truncate ${row.color}`}>{row.label}</span>
+                      </div>
+                    </td>
+                    <td className="py-1.5 px-2 text-right font-mono text-[11px] text-[#D4D4D4]">
+                      {stats.white[row.key]}
+                    </td>
+                    <td className="py-1.5 pl-2 text-right font-mono text-[11px] text-[#D4D4D4]">
+                      {stats.black[row.key]}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </div>
+
+      {/* 3. Post-Game Final Summary & Actionable Takeaways */}
+      <AnalysisPostGameSummary
+        analysisResult={analysisResult}
+        analysisId={analysisResult?.id || null}
+        isAnalyzing={isAnalyzing}
+      />
 
       {/* 4. Phase Breakdown (Collapsed by default inside component) */}
       <AnalysisPhaseBreakdown

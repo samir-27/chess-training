@@ -6,6 +6,7 @@ import express from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
 import mongoose from 'mongoose';
+import { rateLimit } from 'express-rate-limit';
 
 // Middlewares
 import { requireDatabase } from './middleware/databaseMiddleware.js';
@@ -20,6 +21,16 @@ import sessionRoutes from './routes/sessionRoutes.js';
 import authRoutes from './routes/authRoutes.js';
 import gameHistoryRoutes from './routes/gameHistoryRoutes.js';
 import chessComRoutes from './routes/chessComRoutes.js';
+import lichessRoutes from './routes/lichessRoutes.js';
+import weaknessRoutes from './routes/weaknessRoutes.js';
+
+const externalProxyLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 30,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { error: 'Too many external game fetch requests. Please wait a moment and try again.' }
+});
 
 const serverDirectory = path.dirname(fileURLToPath(import.meta.url));
 const projectDirectory = path.dirname(serverDirectory);
@@ -37,7 +48,7 @@ export function createApp() {
         workerSrc: ["'self'", 'blob:'],
         styleSrc: ["'self'", "'unsafe-inline'"],
         imgSrc: ["'self'", 'data:'],
-        connectSrc: ["'self'"],
+        connectSrc: ["'self'", 'https://lichess.org', 'https://tablebase.lichess.ovh'],
         objectSrc: ["'none'"],
         baseUri: ["'self'"],
         frameAncestors: ["'none'"]
@@ -84,7 +95,9 @@ export function createApp() {
   app.use('/api/analyses', requireDatabase, requireSession, analysisWriteLimiter, analysisRoutes);
   app.use('/api/history', requireDatabase, requireSession, analysisWriteLimiter, gameHistoryRoutes);
   app.use('/api/coach', coachRoutes);
-  app.use('/api/chesscom', chessComRoutes);
+  app.use('/api/chesscom', externalProxyLimiter, chessComRoutes);
+  app.use('/api/lichess', externalProxyLimiter, lichessRoutes);
+  app.use('/api/weakness', weaknessRoutes);
 
   // Serve static assets and SPA fallback
   const distDirectory = fs.existsSync(path.join(projectDirectory, 'frontend', 'dist'))

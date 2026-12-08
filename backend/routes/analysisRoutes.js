@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   createAnalysis,
+  checkDuplicateAnalyses,
   listAnalyses,
   getAnalysisById,
   generateCommentary,
@@ -17,6 +18,7 @@ function asyncRoute(handler) {
 }
 
 router.post('/', asyncRoute(createAnalysis));
+router.post('/check-duplicates', asyncRoute(checkDuplicateAnalyses));
 router.get('/', asyncRoute(listAnalyses));
 router.get('/:analysisId', asyncRoute(getAnalysisById));
 router.post('/:analysisId/commentary', asyncRoute(generateCommentary));

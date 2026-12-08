@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { Chess } from 'chess.js';
 import { analyzePgnGame } from '../frontend/src/services/gameAnalysisEngine.js';
 import {
@@ -9,7 +10,11 @@ import {
   buildMoveCoachCacheKey,
   readMoveCoachCache,
   writeMoveCoachCache,
-  shouldSkipLiveCoachRequest
+  shouldSkipLiveCoachRequest,
+  buildPostGameSummaryContext,
+  buildFallbackPostGameSummary,
+  readPostGameSummaryCache,
+  writePostGameSummaryCache
 } from '../frontend/src/services/coachContextBuilder.js';
 import { selectCommentaryCandidates, createCommentaryFallback } from '../frontend/src/services/moveCommentary.js';
 import { sanitizeCoachChatInput, generateCoachChatReply } from '../backend/services/commentary.js';
@@ -82,21 +87,46 @@ describe('Phase 3C Increment 1: Coach Context, Evidence & Sanitization', () => {
     const mockReport = {
       engine: { name: 'Stockfish', version: '10' },
       comprehensive: {
-        phases: { boundaries: { openingEndPly: 2, endgameStartPly: null } },
+        phases: {
+          boundaries: { openingEndPly: 2, endgameStartPly: null },
+          middlegame: {
+            metrics: {
+              white: { kingSafety: 'Castled / Sheltered' },
+              black: { kingSafety: 'Exposed' }
+            },
+            openFiles: ['a', 'd']
+          },
+          endgame: {
+            metrics: {
+              white: { passedPawns: 1 },
+              black: { passedPawns: 2 }
+            },
+            endgameType: 'Rook Endgame'
+          }
+        },
         tacticalSummary: {
           motifsPlayed: [],
-          motifsMissed: [{ ply: 4, motifs: ['fork'] }]
+          motifsMissed: [{
+            ply: 4,
+            motifs: ['fork'],
+            motifDetails: [{ type: 'fork', attackerSquare: 'c7', targetSquares: ['e8', 'a8'] }]
+          }]
         }
       },
       positions: [
         { ply: 0, fen: new Chess().fen(), lines: [{ rank: 1, cp: 20, continuationSan: ['e4', 'e5'] }] },
         { ply: 1, moveNumber: 1, isWhite: true, san: 'e4', uci: 'e2e4', classification: 'book', cpLoss: 0 },
         { ply: 2, moveNumber: 1, isWhite: false, san: 'e5', uci: 'e7e5', classification: 'book', cpLoss: 0 },
-        { ply: 3, moveNumber: 2, isWhite: true, san: 'Nf3', uci: 'g1f3', fen: new Chess().fen(), classification: 'best', cpLoss: 0, lines: [{ rank: 1, cp: 30, continuationSan: ['Nc6'] }] },
+        { ply: 3, moveNumber: 2, isWhite: true, san: 'Nf3', uci: 'g1f3', fen: new Chess().fen(), classification: 'best', cpLoss: 0, lines: [
+          { rank: 1, cp: 30, continuationSan: ['Nf3', 'Nc6', 'Bb5'] },
+          { rank: 2, cp: -80, continuationSan: ['d4', 'exd4'] }
+        ] },
         {
           ply: 4, moveNumber: 2, isWhite: false, san: 'a6', uci: 'a7a6',
           classification: 'mistake', cpLoss: 150, cpLossRaw: 150, winLoss: 15,
-          scoreBefore: 30, scoreAfter: 180, bestMove: { san: 'Nc6', uci: 'b8c6' }
+          scoreBefore: 30, scoreAfter: 180, bestMove: { san: 'Nc6', uci: 'b8c6' },
+          fen: new Chess().fen(),
+          lines: [{ rank: 1, cp: 180, continuationSan: ['Qh4+', 'Kf1'] }]
         }
       ]
     };
@@ -105,8 +135,52 @@ describe('Phase 3C Increment 1: Coach Context, Evidence & Sanitization', () => {
     assert.equal(candidates.length, 1);
     assert.equal(candidates[0].verifiedFindings.phase, 'middlegame');
     assert.deepEqual(candidates[0].verifiedFindings.motifsMissed, ['fork']);
+    assert.equal(candidates[0].fenAfter, mockReport.positions[4].fen);
+    assert.deepEqual(candidates[0].refutationLine, ['Qh4+', 'Kf1']);
+    assert.deepEqual(candidates[0].bestLine, ['Nf3', 'Nc6', 'Bb5']);
+    assert.deepEqual(candidates[0].secondBestLine, {
+      san: 'd4',
+      evaluation: -80,
+      mate: null,
+      moves: ['d4', 'exd4']
+    });
+    assert.deepEqual(candidates[0].motifDetails, [{
+      type: 'fork',
+      attackerSquare: 'c7',
+      targetSquares: ['e8', 'a8']
+    }]);
+    assert.equal(candidates[0].phaseFacts.kingSafety, 'Exposed');
+    assert.deepEqual(candidates[0].phaseFacts.openFiles, ['a', 'd']);
+    assert.equal(candidates[0].phaseFacts.passedPawns, 2);
+    assert.equal(candidates[0].phaseFacts.endgameType, 'Rook Endgame');
     const fallback = createCommentaryFallback(candidates[0]);
     assert.match(fallback, /fork/i);
+    assert.match(fallback, /Qh4\+/);
+  });
+
+  it('createCommentaryFallback gives specific non-empty coaching for brilliant, critical, great, blunder, and miss moves', () => {
+    const evidence = {
+      playedMove: { san: 'Bxh7+' },
+      bestMove: { san: 'Bxh7+' },
+      bestLine: ['Bxh7+', 'Kg8', 'Qh5'],
+      refutationLine: ['Qh4+', 'Kf1'],
+      secondBestLine: { san: 'a3', moves: ['a3', 'Nc6'] },
+      motifDetails: [{ type: 'fork', attackerSquare: 'c7', targetSquares: ['e8', 'a8'] }],
+      verifiedFindings: {}
+    };
+
+    for (const classification of ['brilliant', 'great', 'critical']) {
+      const text = createCommentaryFallback({ ...evidence, classification });
+      assert(text.length > 0);
+      assert.match(text, /Bxh7\+/);
+      assert.match(text, /a3/);
+    }
+
+    for (const classification of ['blunder', 'miss']) {
+      const text = createCommentaryFallback({ ...evidence, classification });
+      assert(text.length > 0);
+      assert.match(text, /Qh4\+/);
+    }
   });
 
   it('sanitizeCoachChatInput validates FENs, strips control chars, bounds history, and generateCoachChatReply safely reports missing config', async () => {
@@ -306,6 +380,51 @@ describe('Phase 3C Increment 1: Coach Context, Evidence & Sanitization', () => {
     const fallback = buildFallbackCoachReply({ question: 'Explain Nf6', context: ctx });
     assert.equal(fallback.source, 'verified-engine');
     assert.match(fallback.answer, /Nf6/);
+    assert.doesNotMatch(fallback.answer, /is classified as|Verified tactical motifs:/i);
+  });
+
+  it('human-like fallback bans robotic templates and Post-Game Summary caches + validates POST /api/coach/summary', async () => {
+    const report = await analyzePgnGame('1. e4 e5 2. Bc4 Nc6 3. Qh5 Nf6 4. Qxf7# 1-0');
+    const summaryCtx = buildPostGameSummaryContext(report);
+    assert.ok(summaryCtx);
+    assert.equal(typeof summaryCtx.totalMoves, 'number');
+
+    const fallbackSummary = buildFallbackPostGameSummary(summaryCtx);
+    assert.equal(fallbackSummary.source, 'verified-engine');
+    assert.ok(fallbackSummary.story.length > 20);
+    assert.ok(fallbackSummary.takeaways.length >= 1 && fallbackSummary.takeaways.length <= 3);
+
+    const store = new Map();
+    const mockStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v))
+    };
+    writePostGameSummaryCache('analysis-summary-1', fallbackSummary, mockStorage);
+    const cachedSummary = readPostGameSummaryCache('analysis-summary-1', mockStorage);
+    assert.equal(cachedSummary.story, fallbackSummary.story);
+
+    const app = createApp();
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    try {
+      const badRes = await fetch(`http://127.0.0.1:${port}/api/coach/summary`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ summaryContext: summaryCtx, extraField: true })
+      });
+      assert.equal(badRes.status, 400);
+      assert.ok(badRes.headers.get('ratelimit') || badRes.headers.get('ratelimit-policy'));
+
+      const missingRes = await fetch(`http://127.0.0.1:${port}/api/coach/summary`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      assert.equal(missingRes.status, 400);
+    } finally {
+      server.close();
+    }
   });
 
 });

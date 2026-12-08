@@ -7,6 +7,8 @@ export default function AnalysisSettingsModal({
   onToggleBestMoveArrow,
   soundEnabled,
   onToggleSound,
+  boardTheme = 'steel-blue',
+  onChangeBoardTheme,
   depth = 16,
   onChangeDepth,
   multiPv = 3,
@@ -15,17 +17,42 @@ export default function AnalysisSettingsModal({
   if (!showSettings) return null;
 
   return (
-    <div className="mb-2 p-3 glass-card border border-brand-border rounded-xl text-xs space-y-2.5 animate-fadeIn">
+    <div className="mb-2 p-3 bg-[#131313] border border-[#333333] rounded-2xl text-xs space-y-2.5 animate-fadeIn">
       <div className="flex items-center justify-between">
-        <span className="font-bold text-white">Analysis Settings</span>
+        <span className="font-semibold text-white">Analysis Settings</span>
         <button
           type="button"
           onClick={onClose}
-          className="text-slate-400 hover:text-white cursor-pointer"
+          className="text-[#A3A3A3] hover:text-white cursor-pointer"
         >
           <X size={14} />
         </button>
       </div>
+
+      {onChangeBoardTheme && (
+        <div className="flex items-center justify-between">
+          <span className="text-[#D4D4D4]">Board theme</span>
+          <div className="flex items-center gap-1">
+            {[
+              { id: 'steel-blue', label: 'Steel Blue' },
+              { id: 'classic-wood', label: 'Classic Wood' }
+            ].map((theme) => (
+              <button
+                key={theme.id}
+                type="button"
+                onClick={() => onChangeBoardTheme(theme.id)}
+                className={`px-2 py-0.5 rounded-lg text-[11px] font-semibold cursor-pointer transition-all ${
+                  boardTheme === theme.id
+                    ? 'bg-[#FBBF24]/20 text-[#FBBF24] border border-[#FBBF24]/40'
+                    : 'bg-[#242424] text-[#A3A3A3] border border-[#333333] hover:text-white'
+                }`}
+              >
+                {theme.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="flex items-center justify-between">
         <span className="text-slate-300">Best-move arrow</span>

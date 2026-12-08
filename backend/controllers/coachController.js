@@ -1,5 +1,5 @@
 import { validatePgn, validateReport } from '../services/validation.js';
-import { generateMoveCommentary, generateCoachChatReply } from '../services/commentary.js';
+import { generateMoveCommentary, generateCoachChatReply, generatePostGameSummary } from '../services/commentary.js';
 
 const ALLOWED_CHAT_KEYS = new Set(['question', 'context', 'history']);
 
@@ -67,4 +67,32 @@ export async function chatWithCoach(req, res) {
       ]
     }
   });
+}
+
+const ALLOWED_SUMMARY_BODY_KEYS = new Set(['summaryContext']);
+
+export async function summarizeGameWithCoach(req, res) {
+  const body = req.body || {};
+  if (typeof body !== 'object' || Array.isArray(body)) {
+    return res.status(400).json({ error: 'Request body must be a JSON object.' });
+  }
+  for (const key of Object.keys(body)) {
+    if (!ALLOWED_SUMMARY_BODY_KEYS.has(key)) {
+      return res.status(400).json({ error: `Unsupported field: ${key}.` });
+    }
+  }
+
+  const sc = body.summaryContext;
+  if (!sc || typeof sc !== 'object' || Array.isArray(sc)) {
+    return res.status(400).json({ error: 'summaryContext object is required.' });
+  }
+  if (sc.criticalMoments !== undefined && (!Array.isArray(sc.criticalMoments) || sc.criticalMoments.length > 6)) {
+    return res.status(400).json({ error: 'summaryContext.criticalMoments must be an array of at most 6 items.' });
+  }
+  if (!isFiniteOrNull(sc.accuracies?.white) || !isFiniteOrNull(sc.accuracies?.black)) {
+    return res.status(400).json({ error: 'Accuracy values must be finite numbers.' });
+  }
+
+  const summary = await generatePostGameSummary({ summaryContext: sc });
+  return res.json(summary);
 }

@@ -1,14 +1,15 @@
 export const STOCKFISH_SEARCH = Object.freeze({
   depth: 16,
   fastDepth: 12,
-  deepDepth: 20,
+  deepDepth: 18,
   minDepth: 8,
   maxDepth: 24,
   threads: 1,
-  hashMb: 16,
-  multiPv: 3,
-  defaultMultiPv: 3,
-  fastMultiPv: 2,
+  hashMb: 32,
+  fastHashMb: 16,
+  multiPv: 2,
+  defaultMultiPv: 2,
+  fastMultiPv: 1,
   minMultiPv: 1,
   maxMultiPv: 3,
   defaultTimeLimitMs: 15_000,
@@ -18,8 +19,20 @@ export const STOCKFISH_SEARCH = Object.freeze({
 
 export function getOptimalPoolSize() {
   if (typeof Worker !== 'function') return 1;
-  const cores = typeof navigator !== 'undefined' ? (navigator.hardwareConcurrency || 1) : 1;
-  return cores >= 4 ? 2 : 1;
+  const cores = typeof navigator !== 'undefined' ? (navigator.hardwareConcurrency || 4) : 4;
+  const desktopCap = Math.min(Math.max(1, cores - 2), 4);
+  const deviceMemory = typeof navigator !== 'undefined' && Number.isFinite(Number(navigator.deviceMemory))
+    ? Number(navigator.deviceMemory)
+    : null;
+  const isMobile = typeof navigator !== 'undefined' && /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent || '');
+
+  if (deviceMemory !== null && deviceMemory <= 4) {
+    return Math.min(desktopCap, deviceMemory <= 2 ? 1 : 2);
+  }
+  if (isMobile) {
+    return Math.min(desktopCap, 2);
+  }
+  return desktopCap;
 }
 
 /**
@@ -70,7 +83,9 @@ export function getStockfishWorkerUrl() {
     typeof WebAssembly.validate === 'function' &&
     WebAssembly.validate(new Uint8Array([0x0, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
 
-  return isWasmSupported ? `${APP_BASE_URL}stockfish.wasm.js` : `${APP_BASE_URL}stockfish.js`;
+  return isWasmSupported
+    ? `${APP_BASE_URL}stockfish-19-lite-single.js`
+    : `${APP_BASE_URL}stockfish-19-asm.js`;
 }
 
 /**
@@ -134,7 +149,7 @@ export class StockfishEngine {
     this.waiters = [];
     this.activeSearch = null;
     this.readyPromise = null;
-    this.engineVersion = 'Stockfish Lite (WASM)';
+    this.engineVersion = 'Stockfish 19 NNUE (WASM)';
     this.closed = false;
     this.options = new Map();
 
@@ -269,12 +284,12 @@ export class StockfishEngine {
       this.worker.postMessage('uci');
       await uciReady;
       await new Promise((resolve) => setTimeout(resolve, 10));
-      this.settings.threads = this.clampOption('Threads', this.settings.threads);
+      this.settings.threads = 1; // Always 1 thread per worker in single-threaded / pool builds
       this.settings.hashMb = this.clampOption('Hash', this.settings.hashMb);
       this.settings.multiPv = this.options.has('MultiPV')
         ? this.clampOption('MultiPV', this.settings.multiPv)
         : 1;
-      this.setOptionIfChanged('Threads', this.settings.threads);
+      this.setOptionIfChanged('Threads', 1);
       this.setOptionIfChanged('Hash', this.settings.hashMb);
       this.setOptionIfChanged('MultiPV', this.settings.multiPv);
       this.setOptionIfChanged('Ponder', false);
@@ -438,9 +453,9 @@ export class StockfishPool {
   } = {}) {
     this.size = Math.max(1, size);
     this.depth = depth;
-    const safeHash = Math.min(32, Math.max(1, Number(hashMb) || 16));
+    const safeHash = Math.min(32, Math.max(1, Number(hashMb) || 32));
     this.settings = { threads: 1, hashMb: safeHash, multiPv };
-    this.engineVersion = 'Stockfish Lite (WASM pool)';
+    this.engineVersion = 'Stockfish 19 NNUE (WASM pool)';
     this.engines = Array.from({ length: this.size }, () => new StockfishEngine({ depth, threads: 1, hashMb: safeHash, multiPv }));
     this.idle = [...this.engines];
     this.queue = [];

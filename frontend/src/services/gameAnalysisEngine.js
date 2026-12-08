@@ -9,9 +9,10 @@ import { Chess } from 'chess.js';
 import { StockfishPool, STOCKFISH_SEARCH, normalizeSearchOptions, getOptimalPoolSize } from './stockfishEngine.js';
 import { isOpeningBookMove } from './openingBookService.js';
 import { analyzeOpeningPhase } from './openingAnalysisService.js';
-import { analyzeTacticalMotifs } from './tacticalMotifService.js';
+import { analyzeTacticalMotifs, TACTICAL_FILTER_VERSION } from './tacticalMotifService.js';
 import { analyzeGamePhases } from './phaseAnalysisService.js';
 import { selectCriticalMoments } from './criticalMomentsService.js';
+import { createHybridEvalSession, queryHybridLichessEval, normalizeCastlingUci } from './lichessEvalClient.js';
 
 // Move Classification Types
 export const Classification = {
@@ -392,8 +393,9 @@ export function centipawnsToWinChance(cp) {
  * When moveColour is 'b', returns Black's expected points (1 - White's expected points) [0, 1].
  */
 export function getExpectedPoints(evaluation, options = {}) {
-  const centipawnGradient = options.centipawnGradient || 0.0035;
-  const moveColour = options.moveColour || 'w';
+  const settings = typeof options === 'string' ? { moveColour: options } : options;
+  const centipawnGradient = settings.centipawnGradient || 0.00368208;
+  const moveColour = settings.moveColour || settings.moverColor || 'w';
   const isWhite = moveColour === 'w' || moveColour === 'white';
 
   const isMate = evaluation?.type === 'mate' || (evaluation?.mate !== null && evaluation?.mate !== undefined);
@@ -460,60 +462,102 @@ export function calculateCentipawnLoss(scoreBefore, scorePlayed, isWhite, mateBe
 }
 
 /**
- * Checks piece safety using attackers and defenders (WintrChess pieceSafety.ts)
+ * Returns legal captures by the opposing side, or legal recaptures after the
+ * target is hypothetically captured when `includeDefenders` is true.
  */
-export function isPieceSafe(board, piece, playedMove = null) {
-  const oppColor = piece.color === 'w' ? 'b' : 'w';
-  const attackerSquares = board.attackers(piece.square, oppColor);
-  const directAttackers = attackerSquares.map((sq) => {
-    const p = board.get(sq);
-    return { square: sq, type: p?.type, color: oppColor };
-  }).filter((p) => Boolean(p.type));
+function boardWithTurn(board, color) {
+  const fields = board.fen().split(' ');
+  fields[1] = color;
+  fields[3] = '-';
+  return new Chess(fields.join(' '));
+}
 
-  if (directAttackers.length === 0) return true;
-
-  const defenderSquares = board.attackers(piece.square, piece.color);
-  const defenders = defenderSquares.map((sq) => {
-    const p = board.get(sq);
-    return { square: sq, type: p?.type, color: piece.color };
-  }).filter((p) => Boolean(p.type));
-
-  // Favourable exchange (e.g. rook for two minor pieces or equal trade with defenders)
-  if (
-    playedMove?.captured &&
-    piece.type === 'r' &&
-    PIECE_VALUES[playedMove.captured] === PIECE_VALUES['n'] &&
-    directAttackers.length === 1 &&
-    defenders.length > 0 &&
-    PIECE_VALUES[directAttackers[0].type] === PIECE_VALUES['n']
-  ) {
-    return true;
-  }
-
-  // A piece with a direct attacker of lower value than itself isn't safe
-  const hasLowerValueAttacker = directAttackers.some((att) =>
-    (PIECE_VALUES[att.type] || 100) < (PIECE_VALUES[piece.type] || 100)
+function legalCapturesOnSquare(board, color, square) {
+  const sideToMove = boardWithTurn(board, color);
+  return sideToMove.moves({ verbose: true }).filter((move) =>
+    move.to === square && move.isCapture()
   );
-  if (hasLowerValueAttacker) return false;
+}
 
-  // A piece that does not have more attackers than defenders is safe
-  if (directAttackers.length <= defenders.length) {
-    return true;
+export function getAttackingMoves(board, piece, includeDefenders = false) {
+  const attackingColor = includeDefenders
+    ? piece.color
+    : piece.color === 'w' ? 'b' : 'w';
+
+  if (!includeDefenders) {
+    return legalCapturesOnSquare(board, attackingColor, piece.square);
   }
 
-  // A piece defended by any pawn is safe against equal/higher attackers
-  if (defenders.some((def) => def.type === 'p')) {
-    return true;
+  const opponentCaptures = legalCapturesOnSquare(
+    board,
+    piece.color === 'w' ? 'b' : 'w',
+    piece.square
+  );
+  const recaptures = new Map();
+  for (const capture of opponentCaptures) {
+    const afterCapture = boardWithTurn(board, capture.color);
+    afterCapture.move({
+      from: capture.from,
+      to: capture.to,
+      ...(capture.promotion ? { promotion: capture.promotion } : {})
+    });
+    for (const move of legalCapturesOnSquare(afterCapture, attackingColor, piece.square)) {
+      recaptures.set(`${move.from}${move.to}${move.promotion || ''}`, move);
+    }
   }
+  return [...recaptures.values()];
+}
 
-  return false;
+function exchangeGain(board, square, color, depth = 0) {
+  if (depth >= 30) return 0;
+  const captures = legalCapturesOnSquare(board, color, square);
+  if (!captures.length) return 0;
+
+  let bestGain = 0;
+  for (const capture of captures) {
+    const captured = board.get(square);
+    const capturedValue = PIECE_VALUES[captured?.type] || 0;
+    const promotionGain = capture.promotion
+      ? (PIECE_VALUES[capture.promotion] || 0) - PIECE_VALUES.p
+      : 0;
+    const next = boardWithTurn(board, color);
+    next.move({
+      from: capture.from,
+      to: capture.to,
+      ...(capture.promotion ? { promotion: capture.promotion } : {})
+    });
+    const replyGain = exchangeGain(next, square, color === 'w' ? 'b' : 'w', depth + 1);
+    bestGain = Math.max(bestGain, capturedValue + promotionGain - replyGain);
+  }
+  return bestGain;
+}
+
+/**
+ * A piece is safe when no legal capture wins material after the exchange sequence.
+ */
+export function isPieceSafe(board, piece) {
+  const occupant = board.get(piece.square);
+  if (!occupant || occupant.color !== piece.color) return true;
+  const attackingColor = piece.color === 'w' ? 'b' : 'w';
+  if (!board.attackers(piece.square, attackingColor).length) return true;
+
+  const attackers = getAttackingMoves(board, piece, false);
+  if (!attackers.length) return true;
+
+  const defenders = getAttackingMoves(board, piece, true);
+  const pieceValue = PIECE_VALUES[piece.type] || 0;
+  const onlyHigherAttackers = attackers.every((move) =>
+    (PIECE_VALUES[move.piece] || 0) > pieceValue
+  );
+  if (onlyHigherAttackers && defenders.length > 0) return true;
+
+  return exchangeGain(board, piece.square, piece.color === 'w' ? 'b' : 'w') <= 0;
 }
 
 /**
  * Returns list of player's non-pawn pieces left unsafe / sacrificed
  */
-export function getUnsafePieces(board, color, playedMove = null) {
-  const capturedPieceValue = playedMove?.captured ? (PIECE_VALUES[playedMove.captured] || 0) : 0;
+export function getUnsafePieces(board, color, _playedMove = null) {
   const unsafe = [];
 
   for (let r = 1; r <= 8; r++) {
@@ -525,8 +569,7 @@ export function getUnsafePieces(board, color, playedMove = null) {
         piece.color === color &&
         piece.type !== 'p' && // Pawns are not considered piece sacrifices
         piece.type !== 'k' && // King cannot be sacrificed
-        (PIECE_VALUES[piece.type] || 0) > capturedPieceValue &&
-        !isPieceSafe(board, { square, type: piece.type, color }, playedMove)
+        !isPieceSafe(board, { square, type: piece.type, color })
       ) {
         unsafe.push({ square, type: piece.type, color });
       }
@@ -543,12 +586,12 @@ export function isPieceTrapped(board, piece) {
   const standingSafe = isPieceSafe(board, piece);
   if (standingSafe) return false;
 
-  const moves = board.moves({ square: piece.square, verbose: true });
+  const moves = boardWithTurn(board, piece.color).moves({ square: piece.square, verbose: true });
   if (moves.length === 0) return true;
 
   return moves.every((move) => {
     try {
-      const escapeBoard = new Chess(board.fen());
+      const escapeBoard = boardWithTurn(board, piece.color);
       const escapeMove = escapeBoard.move(move);
       if (!escapeMove) return true;
       return !isPieceSafe(escapeBoard, { square: escapeMove.to, type: piece.type, color: piece.color }, escapeMove);
@@ -558,33 +601,171 @@ export function isPieceTrapped(board, piece) {
   });
 }
 
-/**
- * Preliminary check for Critical and Brilliant moves
- */
-export function isMoveCriticalCandidate({
-  chessBefore,
-  moverScore,
-  isMoverMate,
-  secondMoverScore = null,
-  playedMove
-}) {
-  if (secondMoverScore !== null) {
-    if (secondMoverScore >= 700) return false;
-  } else if (!isMoverMate && moverScore >= 700) {
+function hasImmediateMate(board, color) {
+  for (const move of boardWithTurn(board, color).moves({ verbose: true })) {
+    const next = boardWithTurn(board, color);
+    next.move({ from: move.from, to: move.to, ...(move.promotion ? { promotion: move.promotion } : {}) });
+    if (next.isCheckmate()) return true;
+  }
+  return false;
+}
+
+export function hasDangerLevels(board, unsafePiece, attackers) {
+  const defendingColor = unsafePiece.color;
+  return attackers.length > 0 && attackers.every((attacker) => {
+    const afterCapture = boardWithTurn(board, attacker.color);
+    const capture = afterCapture.moves({ verbose: true }).find((move) =>
+      move.from === attacker.from && move.to === unsafePiece.square && move.isCapture()
+    );
+    if (!capture) return true;
+
+    afterCapture.move({
+      from: capture.from,
+      to: capture.to,
+      ...(capture.promotion ? { promotion: capture.promotion } : {})
+    });
+    if (hasImmediateMate(afterCapture, defendingColor)) return true;
+
+    const attackerValue = PIECE_VALUES[capture.piece] || 0;
+    return legalCapturesOnSquare(afterCapture, defendingColor, unsafePiece.square).some((reply) =>
+      (PIECE_VALUES[reply.captured] || attackerValue) >= (PIECE_VALUES[unsafePiece.type] || 0)
+    );
+  });
+}
+
+export function isMoveCriticalCandidate(previous, current) {
+  if (!previous?.board || !current?.board || previous.isBook || current.isBook) return false;
+  const moverColor = current.playedMove?.color || previous.board.turn();
+  const bestUci = previous.bestMove?.uci;
+  const isTopMove = Boolean(current.uci && bestUci && current.uci === bestUci);
+  const isNearTopMove = current.cpLoss !== null &&
+    current.cpLoss !== undefined &&
+    Number.isFinite(Number(current.cpLoss)) &&
+    Number(current.cpLoss) <= 10;
+  if (!isTopMove && !isNearTopMove) return false;
+
+  const pointsBefore = getExpectedPoints(previous.evaluation, { moveColour: moverColor });
+  const pointsAfter = getExpectedPoints(current.evaluation, { moveColour: moverColor });
+  if (pointsBefore >= 0.92 || pointsBefore <= 0.08 || pointsAfter < 0.45) return false;
+
+  const legalMoves = previous.legalMoves || previous.board.moves({ verbose: true });
+  return legalMoves.length > 2;
+}
+
+export function considerBrilliantClassification(previous, current) {
+  if (!isMoveCriticalCandidate(previous, current) || current.playedMove?.promotion) return false;
+
+  const moverColor = current.playedMove.color;
+  const previousUnsafePieces = getUnsafePieces(previous.board, moverColor);
+  const unsafePieces = getUnsafePieces(current.board, moverColor, current.playedMove);
+  if (!current.board.isCheck() && unsafePieces.length < previousUnsafePieces.length) return false;
+  if (unsafePieces.every((piece) =>
+    hasDangerLevels(current.board, piece, getAttackingMoves(current.board, piece, false))
+  )) return false;
+
+  const previousTrappedPieces = previousUnsafePieces.filter((piece) => isPieceTrapped(previous.board, piece));
+  const trappedPieces = unsafePieces.filter((piece) => isPieceTrapped(current.board, piece));
+  const movedPieceTrapped = previousTrappedPieces.some((piece) => piece.square === current.playedMove.from);
+  if (
+    trappedPieces.length === unsafePieces.length ||
+    movedPieceTrapped ||
+    trappedPieces.length < previousTrappedPieces.length
+  ) return false;
+
+  return unsafePieces.length > 0;
+}
+
+export function considerCriticalClassification(previous, current) {
+  if (!isMoveCriticalCandidate(previous, current)) return false;
+  if (current.subjectiveEvaluation?.type === 'mate' && current.subjectiveEvaluation.value > 0) {
     return false;
   }
 
-  // Moves in losing positions cannot be critical
-  if (!isMoverMate && moverScore < 0) return false;
-  if (isMoverMate && moverScore < 0) return false;
+  if (current.playedMove?.captured) {
+    let capturedSquare = current.playedMove.to;
+    if (current.playedMove.flags?.includes('e')) {
+      capturedSquare = `${current.playedMove.to[0]}${current.playedMove.color === 'w' ? '5' : '4'}`;
+    }
+    const capturedPiece = {
+      square: capturedSquare,
+      type: current.playedMove.captured,
+      color: current.playedMove.color === 'w' ? 'b' : 'w'
+    };
+    if (!isPieceSafe(previous.board, capturedPiece)) return false;
+  }
 
-  // Disallow queen promotions as critical moves
-  if (playedMove.promotion === 'q') return false;
+  const secondEvaluation = previous.secondTopLine?.evaluation;
+  if (secondEvaluation === null || secondEvaluation === undefined) return false;
+  return getExpectedPointsLoss(previous.evaluation, secondEvaluation, moverColorFor(current, previous)) >= 0.10;
+}
 
-  // Disallow moves that must be played anyway to escape check
-  if (chessBefore.isCheck()) return false;
+function moverColorFor(current, previous) {
+  return current.playedMove?.color || previous.board.turn();
+}
 
-  return true;
+function toMoveClassificationContext({
+  chessBefore,
+  chessAfter,
+  movePlayed,
+  playedUci,
+  bestUci,
+  bestSan,
+  scoreBest,
+  scorePlayed,
+  mateBest,
+  matePlayed,
+  secondBestLine,
+  cpLoss,
+  isBook = false
+}) {
+  const moverColor = movePlayed.color;
+  const moverSign = moverColor === 'w' ? 1 : -1;
+  const lineMate = secondBestLine?.mate ?? null;
+  const lineCp = secondBestLine?.whiteCp ?? secondBestLine?.cp ?? secondBestLine?.evaluation;
+  return {
+    previous: {
+      board: chessBefore,
+      evaluation: {
+        type: mateBest !== null ? 'mate' : 'centipawn',
+        value: mateBest ?? scoreBest,
+        whiteCp: scoreBest,
+        mate: mateBest,
+        turn: chessBefore.turn()
+      },
+      bestMove: { uci: bestUci, san: bestSan },
+      secondTopLine: secondBestLine ? {
+        san: secondBestLine.continuationSan?.[0] || secondBestLine.san || null,
+        evaluation: {
+          type: lineMate !== null ? 'mate' : 'centipawn',
+          value: lineMate ?? lineCp,
+          whiteCp: lineCp ?? scoreBest,
+          mate: lineMate,
+          turn: chessBefore.turn()
+        },
+        mate: lineMate,
+        moves: (secondBestLine.continuationSan || []).slice(0, 4)
+      } : null,
+      legalMoves: chessBefore.moves({ verbose: true }),
+      isBook
+    },
+    current: {
+      board: chessAfter,
+      uci: playedUci,
+      cpLoss,
+      playedMove: movePlayed,
+      evaluation: {
+        type: matePlayed !== null ? 'mate' : 'centipawn',
+        value: matePlayed ?? scorePlayed,
+        whiteCp: scorePlayed,
+        mate: matePlayed,
+        turn: chessAfter.turn()
+      },
+      subjectiveEvaluation: matePlayed !== null
+        ? { type: 'mate', value: matePlayed * moverSign }
+        : { type: 'centipawn', value: scorePlayed * moverSign },
+      isBook
+    }
+  };
 }
 
 /**
@@ -680,13 +861,8 @@ export function isBrilliantSacrifice({
   return true;
 }
 
-export const considerBrilliantClassification = isBrilliantSacrifice;
-
 /**
- * Great move detector:
- * Identifies "only moves" where all alternatives significantly drop evaluation.
- * Uses MultiPV evaluation gaps (second move point loss >= 0.12 or centipawn gap >= 120).
- * Filters out trivial recaptures, queen promotions, and blowouts (>= 600 cp).
+ * Backward-compatible wrapper for the older unit-test/API shape.
  */
 export function isGreatMove({
   chessBefore,
@@ -700,52 +876,31 @@ export function isGreatMove({
   secondBestLine = null,
   plyIndex = 0
 }) {
-  if (!isTopChoice) return false;
-  if (chessAfter.isCheckmate()) return false;
-  if (playedMove.promotion === 'q') return false;
-
-  // Blowout positions are not "Great"
-  if (!isMoverMate && moverScore >= 600) return false;
-  if (isMoverMate && mateScore > 0 && mateScore <= 3) return false;
-
-  // Cannot be a capture of free, undefended material
-  if (playedMove.captured) {
-    const oppColor = isWhite ? 'b' : 'w';
-    const capturedPiece = { square: playedMove.to, type: playedMove.captured, color: oppColor };
-    const wasSafe = isPieceSafe(chessBefore, capturedPiece);
-    if (!wasSafe) return false;
-  }
-
-  // MultiPV gap verification:
-  if (secondBestLine) {
-    const sCp = secondBestLine.whiteCp ?? secondBestLine.cp ?? 0;
-    const sMate = secondBestLine.mate ?? null;
-    const moverColor = isWhite ? 'w' : 'b';
-
-    const secondPointLoss = getExpectedPointsLoss(
-      { type: isMoverMate ? 'mate' : 'centipawn', value: isMoverMate ? mateScore : moverScore },
-      { type: sMate !== null ? 'mate' : 'centipawn', value: sMate !== null ? (sMate * (isWhite ? 1 : -1)) : (isWhite ? sCp : -sCp) },
-      moverColor
-    );
-
-    const sMoverScore = sMate !== null
-      ? (sMate * (isWhite ? 1 : -1) * 10000)
-      : (isWhite ? sCp : -sCp);
-
-    const cpGap = moverScore - sMoverScore;
-
-    // Requirement: 2nd best move loses >= 0.12 expected points or >= 120 cp
-    if (secondPointLoss >= 0.12 || cpGap >= 120) {
-      return true;
-    }
-    return false;
-  }
-
-  // Fallback heuristic if no MultiPV available
-  return plyIndex > 6 && moverScore >= -150 && moverScore <= 200 && playedMove.piece !== 'p' && playedMove.piece !== 'k';
+  if (!chessBefore || !chessAfter || !secondBestLine) return false;
+  const moverSign = isWhite ? 1 : -1;
+  const playedUci = `${playedMove.from}${playedMove.to}${playedMove.promotion || ''}`;
+  const scoreWhite = moverScore * moverSign;
+  const secondWhiteCp = secondBestLine.whiteCp ?? secondBestLine.cp ?? 0;
+  const context = toMoveClassificationContext({
+    chessBefore,
+    chessAfter,
+    movePlayed: playedMove,
+    playedUci,
+    bestUci: isTopChoice ? playedUci : `not-${playedUci}`,
+    bestSan: playedMove.san,
+    scoreBest: scoreWhite,
+    scorePlayed: scoreWhite,
+    mateBest: isMoverMate ? mateScore * moverSign : null,
+    matePlayed: isMoverMate ? mateScore * moverSign : null,
+    secondBestLine: {
+      ...secondBestLine,
+      whiteCp: secondWhiteCp,
+      mate: secondBestLine.mate ?? null
+    },
+    cpLoss: isTopChoice ? 0 : 11
+  });
+  return considerCriticalClassification(context.previous, context.current);
 }
-
-export const considerCriticalClassification = isGreatMove;
 
 /**
  * Point loss classifier using expected point losses or mate losses.
@@ -952,23 +1107,28 @@ export function classifyMove({
   );
 
   const isStalemate = Boolean(chessAfter?.isStalemate());
+  const classificationContext = chessAfter
+    ? toMoveClassificationContext({
+        chessBefore,
+        chessAfter,
+        movePlayed,
+        playedUci,
+        bestUci,
+        bestSan,
+        scoreBest,
+        scorePlayed,
+        mateBest,
+        matePlayed,
+        secondBestLine,
+        cpLoss: _cpLoss
+      })
+    : null;
 
-  // 4. Brilliant Move Check (genuine sacrifice maintaining advantage)
+  // 4. Brilliant Move Check (sound top-choice sacrifice)
   if (
-    chessAfter &&
+    classificationContext &&
     !isStalemate &&
-    isBrilliantSacrifice({
-      chessBefore,
-      chessAfter,
-      playedMove: movePlayed,
-      isWhite,
-      moverScore,
-      isMoverMate,
-      mateScore,
-      pointLoss,
-      isTopChoice,
-      secondBestLine
-    })
+    considerBrilliantClassification(classificationContext.previous, classificationContext.current)
   ) {
     return {
       classification: Classification.BRILLIANT,
@@ -976,23 +1136,11 @@ export function classifyMove({
     };
   }
 
-  // 5. Great Move Check (critical "only move" based on candidate alternatives)
+  // 5. Critical Move Check (substantial expected-points gap to the alternative)
   if (
-    isTopChoice &&
-    chessAfter &&
+    classificationContext &&
     !isStalemate &&
-    isGreatMove({
-      chessBefore,
-      chessAfter,
-      playedMove: movePlayed,
-      isWhite,
-      moverScore,
-      isMoverMate,
-      mateScore,
-      isTopChoice,
-      secondBestLine,
-      plyIndex
-    })
+    considerCriticalClassification(classificationContext.previous, classificationContext.current)
   ) {
     return {
       classification: Classification.GREAT,
@@ -1105,6 +1253,7 @@ export function selectCriticalPositionsForDeepening(analyzedPositions, { maxDeep
 
     const reasons = [];
     let priority = 0;
+    const cpLoss = Number(pos.cpLossRaw ?? pos.cpLoss ?? 0);
 
     // 1. Missed win or missed forced mate
     if (pos.classification === Classification.MISS || pos.missedTactic) {
@@ -1121,8 +1270,17 @@ export function selectCriticalPositionsForDeepening(analyzedPositions, { maxDeep
       priority = Math.max(priority, 90);
     }
 
+    const isTopChoice = pos.bestMove?.uci === pos.uci;
+    const hasTacticalCandidate =
+      isTopChoice &&
+      cpLoss <= 10 &&
+      (pos.isCapture || pos.givesCheck || (Array.isArray(pos.hangingPieces) && pos.hangingPieces.length > 0));
+    if (hasTacticalCandidate) {
+      reasons.push('multipv_critical_check');
+      priority = Math.max(priority, 65);
+    }
+
     // 3. Major tactical turning point in a non-blowout position
-    const cpLoss = Number(pos.cpLossRaw ?? pos.cpLoss ?? 0);
     const winLoss = Number(pos.winLoss ?? 0);
     const beforeAbs = Math.abs(Number(pos.scoreBefore ?? 0));
     if ((cpLoss >= 120 || winLoss >= 12) && beforeAbs < 600) {
@@ -1151,6 +1309,109 @@ export function selectCriticalPositionsForDeepening(analyzedPositions, { maxDeep
 }
 
 /**
+ * Parses a PGN [%clk H:MM:SS(.d)] timestamp string into secondsRemaining + raw string.
+ */
+function parseClkTimestamp(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const parts = trimmed.split(':').map(Number);
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  let seconds = 0;
+  if (parts.length === 3) {
+    seconds = parts[0] * 3600 + parts[1] * 60 + parts[2];
+  } else if (parts.length === 2) {
+    seconds = parts[0] * 60 + parts[1];
+  } else if (parts.length === 1) {
+    seconds = parts[0];
+  } else {
+    return null;
+  }
+  return {
+    secondsRemaining: Math.round(seconds * 10) / 10,
+    raw: trimmed
+  };
+}
+
+/**
+ * Parses [%clk ...] comments in sequential mainline ply order from PGN movetext,
+ * avoiding FEN-keyed comment collisions on repeated positions/transpositions.
+ * Returns a 1-indexed map/array where index `ply` (1..N) holds `{ secondsRemaining, raw }`.
+ */
+export function parsePlyClocksFromPgn(pgnText) {
+  if (!pgnText || typeof pgnText !== 'string') return [];
+  const lines = pgnText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  let bodyStartIdx = 0;
+  while (bodyStartIdx < lines.length) {
+    const t = lines[bodyStartIdx].trim();
+    if (!t || (t.startsWith('[') && t.endsWith(']'))) {
+      bodyStartIdx++;
+    } else {
+      break;
+    }
+  }
+  const movetext = lines.slice(bodyStartIdx).join('\n');
+  const clocksByPly = [];
+  let currentPly = 0;
+  let parenDepth = 0;
+  let token = '';
+
+  const flushToken = () => {
+    const rawTok = token.trim();
+    token = '';
+    if (!rawTok || parenDepth > 0) return;
+    if (/^\d+\.+$/.test(rawTok)) return;
+    if (rawTok === '1-0' || rawTok === '0-1' || rawTok === '1/2-1/2' || rawTok === '*') return;
+    if (/^\$\d+$/.test(rawTok)) return;
+    const stripped = rawTok.replace(/^\d+\.+/, '').replace(/[!?]+$/, '');
+    if (!stripped) return;
+    if (/^(?:[a-h]|[NBRQK]|O-O|0-0)/i.test(stripped)) {
+      currentPly++;
+    }
+  };
+
+  for (let i = 0; i < movetext.length; i++) {
+    const ch = movetext[i];
+    if (ch === ';') {
+      flushToken();
+      while (i < movetext.length && movetext[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '{') {
+      flushToken();
+      const closeIdx = movetext.indexOf('}', i + 1);
+      const comment = closeIdx === -1 ? movetext.slice(i + 1) : movetext.slice(i + 1, closeIdx);
+      if (parenDepth === 0 && currentPly > 0 && !clocksByPly[currentPly]) {
+        const match = comment.match(/\[%clk\s+([0-9:.]+)\]/i);
+        if (match) {
+          const parsed = parseClkTimestamp(match[1]);
+          if (parsed) clocksByPly[currentPly] = parsed;
+        }
+      }
+      i = closeIdx === -1 ? movetext.length : closeIdx;
+      continue;
+    }
+    if (ch === '(') {
+      flushToken();
+      parenDepth++;
+      continue;
+    }
+    if (ch === ')') {
+      flushToken();
+      if (parenDepth > 0) parenDepth--;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flushToken();
+      continue;
+    }
+    token += ch;
+  }
+  flushToken();
+
+  return clocksByPly;
+}
+
+/**
  * Analyzes each distinct position with local Stockfish (Pass 1) and selective
  * Pass 2 adaptive deepening on genuinely critical positions.
  */
@@ -1158,6 +1419,7 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
   signal,
   depth = STOCKFISH_SEARCH.depth,
   deepDepth = STOCKFISH_SEARCH.deepDepth,
+  deepMultiPv = 2,
   threads = STOCKFISH_SEARCH.threads,
   hashMb = STOCKFISH_SEARCH.hashMb,
   multiPv = STOCKFISH_SEARCH.defaultMultiPv,
@@ -1165,6 +1427,7 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
   adaptiveDeepening = true,
   maxDeepPositions = 6,
   skipBookSearch = false,
+  useHybridLichess = true,
   poolSize = null,
   enginePool = null
 } = {}) {
@@ -1178,6 +1441,7 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
 
   const history = chess.history({ verbose: true });
   const headers = chess.header();
+  const plyClocks = parsePlyClocksFromPgn(pgnText);
 
   if (history.length === 0) {
     throw new Error('PGN contains no moves.');
@@ -1202,6 +1466,7 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
     : null);
   const sourceName = engine ? 'Stockfish' : 'deterministic local minimax fallback';
   const positionCache = new Map();
+  const hybridSession = createHybridEvalSession();
   const preview = createAnalysisPreview(pgnText);
 
   const evaluateFen = (fen, evalOverrides = {}) => {
@@ -1231,8 +1496,18 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
         };
       } else {
         if (engine) {
-          const uciResult = await engine.analyze(fen, signal, null, evalOpts);
-          const bestMoveUci = uciResult.bestMoveUci;
+          let uciResult = null;
+          if (useHybridLichess && !evalOverrides.skipHybrid && !enginePool) {
+            uciResult = await queryHybridLichessEval(fen, {
+              ply: evalOverrides.ply ?? null,
+              signal,
+              session: hybridSession
+            });
+          }
+          if (!uciResult) {
+            uciResult = await engine.analyze(fen, signal, null, evalOpts);
+          }
+          const bestMoveUci = normalizeCastlingUci(uciResult.bestMoveUci, position);
           const bestMove = bestMoveUci ? position.moves({ verbose: true }).find((move) =>
             move.from === bestMoveUci.slice(0, 2) &&
             move.to === bestMoveUci.slice(2, 4) &&
@@ -1246,7 +1521,8 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
               const continuationBoard = new Chess(fen);
               const continuationSan = [];
               const continuationUci = [];
-              for (const uci of line.pv || []) {
+              for (const rawUci of line.pv || []) {
+                const uci = normalizeCastlingUci(rawUci, continuationBoard);
                 const move = continuationBoard.move({
                   from: uci.slice(0, 2),
                   to: uci.slice(2, 4),
@@ -1339,7 +1615,7 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
     let scheduled = 0;
     for (let j = fromIndex + 1; j < plyMeta.length && scheduled < resolvedPoolSize; j++) {
       if (!isInteriorBookPly(j)) {
-        evaluateFen(plyMeta[j].fenAfter).catch(() => {});
+        evaluateFen(plyMeta[j].fenAfter, { ply: j + 1 }).catch(() => {});
         scheduled++;
       }
     }
@@ -1358,7 +1634,7 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
           bestMoveUci: `${plyMeta[0].executed.from}${plyMeta[0].executed.to}${plyMeta[0].executed.promotion || ''}`,
           lines: []
         }
-      : await evaluateFen(analysisEngine.fen());
+      : await evaluateFen(analysisEngine.fen(), { ply: 0 });
     analyzedPositions.push({
       ply: 0,
       fen: analysisEngine.fen(),
@@ -1415,7 +1691,7 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
             bestMoveUci: `${plyMeta[i + 1].executed.from}${plyMeta[i + 1].executed.to}${plyMeta[i + 1].executed.promotion || ''}`,
             lines: []
           }
-        : await evaluateFen(analysisEngine.fen());
+        : await evaluateFen(analysisEngine.fen(), { ply: i + 1 });
       const playedScore = afterEval.whiteCp;
       const moverSign = isWhite ? 1 : -1;
       const bestNormCp = normalizeEvaluationToWhiteCp({ whiteCp: bestScore, mate: currentEval.mate, turn: fenBefore.split(' ')[1] });
@@ -1511,6 +1787,7 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
         critical: !isBookMove && (effectiveCpLoss >= 200 || currentEval.mate !== null || hangingPieces.length > 0),
         missedTactic: !isBookMove && missedTactic,
         hangingPieces: isBookMove ? [] : hangingPieces,
+        clock: plyClocks[i + 1] || null,
         explanation
       });
       currentEval = afterEval;
@@ -1553,8 +1830,8 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
         if (!pos || !prevPos) continue;
 
         const [deepBeforeEval, deepAfterEval] = await Promise.all([
-          evaluateFen(prevPos.fen, { depth: targetDeepDepth, multiPv: searchOpts.multiPv }),
-          evaluateFen(pos.fen, { depth: targetDeepDepth, multiPv: searchOpts.multiPv })
+          evaluateFen(prevPos.fen, { depth: targetDeepDepth, multiPv: Math.max(2, searchOpts.multiPv, deepMultiPv), skipHybrid: true }),
+          evaluateFen(pos.fen, { depth: targetDeepDepth, multiPv: Math.max(2, searchOpts.multiPv, deepMultiPv), skipHybrid: true })
         ]);
         if (signal?.aborted) throw new DOMException('Analysis was cancelled.', 'AbortError');
 
@@ -1624,6 +1901,10 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
           else blackCpLossSum += (deepCpLoss - pos.cpLossRaw);
         }
 
+        analyzedPositions[ply - 1] = {
+          ...prevPos,
+          lines: deepBeforeEval.lines
+        };
         analyzedPositions[ply] = {
           ...pos,
           score: deepPlayedScore,
@@ -1730,7 +2011,11 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
     date: headers.Date || new Date().toISOString().slice(0, 10),
     result: headers.Result || '*',
     whiteElo: headers.WhiteElo || '?',
-    blackElo: headers.BlackElo || '?'
+    blackElo: headers.BlackElo || '?',
+    timeControl: headers.TimeControl || '',
+    termination: headers.Termination || '',
+    utcDate: headers.UTCDate || '',
+    link: headers.Link || headers.SiteUrl || (typeof headers.Site === 'string' && /^https?:\/\//i.test(headers.Site) ? headers.Site : '')
   };
   const reportAccuracies = { white: whiteAccuracy, black: blackAccuracy };
   const reportAcpl = { white: whiteAcpl, black: blackAcpl };
@@ -1738,12 +2023,28 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
     white: countClassifications(whiteMoves),
     black: countClassifications(blackMoves)
   };
+  const reportEstimatedRatings = {
+    white: estimateGameRating({
+      accuracy: whiteAccuracy,
+      acpl: whiteAcpl,
+      oppElo: headers.BlackElo,
+      oppAccuracy: blackAccuracy
+    }),
+    black: estimateGameRating({
+      accuracy: blackAccuracy,
+      acpl: blackAcpl,
+      oppElo: headers.WhiteElo,
+      oppAccuracy: whiteAccuracy
+    }),
+    isEstimate: true
+  };
 
   const comprehensive = buildComprehensiveReport({
     headers: reportHeaders,
     opening: gameOpening,
     accuracies: reportAccuracies,
     acpl: reportAcpl,
+    estimatedRatings: reportEstimatedRatings,
     breakdown: reportBreakdown,
     positions: analyzedPositions,
     totalPlies: history.length
@@ -1754,6 +2055,7 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
     opening: gameOpening,
     accuracies: reportAccuracies,
     acpl: reportAcpl,
+    estimatedRatings: reportEstimatedRatings,
     breakdown: reportBreakdown,
     engine: {
       name: sourceName,
@@ -1772,6 +2074,64 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
   };
 }
 
+const ACCURACY_RATING_POINTS = [
+  [50, 650],
+  [65, 1050],
+  [75, 1400],
+  [82, 1700],
+  [88, 2050],
+  [93, 2450],
+  [95, 2650],
+  [97, 2850],
+  [99, 3000]
+];
+
+function accuracyRatingScore(accuracy) {
+  if (accuracy <= ACCURACY_RATING_POINTS[0][0]) {
+    const [x0, y0] = ACCURACY_RATING_POINTS[0];
+    const [x1, y1] = ACCURACY_RATING_POINTS[1];
+    return y0 + ((accuracy - x0) / (x1 - x0)) * (y1 - y0);
+  }
+  for (let i = 1; i < ACCURACY_RATING_POINTS.length; i++) {
+    const [x1, y1] = ACCURACY_RATING_POINTS[i];
+    const [x0, y0] = ACCURACY_RATING_POINTS[i - 1];
+    if (accuracy <= x1) {
+      return y0 + ((accuracy - x0) / (x1 - x0)) * (y1 - y0);
+    }
+  }
+  return 3000;
+}
+
+/**
+ * Computes a deterministic estimated Game Rating (performance Elo estimate, 400–3100)
+ * from accuracy, ACPL, and optional opponent Elo/accuracy.
+ */
+export function estimateGameRating({ accuracy, acpl, oppElo = null, oppAccuracy = null } = {}) {
+  const clamp = (val, min, max) => Math.max(min, Math.min(max, val));
+  const accRaw = Number(accuracy);
+  const acc = clamp(Number.isFinite(accRaw) ? accRaw : 70, 0, 100);
+  const acplRaw = Number(acpl);
+  const safeAcpl = clamp(Number.isFinite(acplRaw) ? acplRaw : 50, 0, 1000);
+
+  const accScore = accuracyRatingScore(acc);
+  const acplScore = clamp(4610 - 500 * Math.log2(Math.max(1, safeAcpl) + 4), 400, 3050);
+  const basePerf = accScore * 0.70 + acplScore * 0.30;
+
+  const parsedOppElo = Number(oppElo);
+  let perf = basePerf;
+  if (Number.isFinite(parsedOppElo) && parsedOppElo > 200) {
+    const parsedOppAcc = oppAccuracy === null || oppAccuracy === undefined ? NaN : Number(oppAccuracy);
+    const oppAcc = Number.isFinite(parsedOppAcc) ? clamp(parsedOppAcc, 40, 100) : acc;
+    const oppAnchor = parsedOppElo + (acc - oppAcc) * 18;
+    perf = basePerf * 0.60 + oppAnchor * 0.40;
+    if (acc >= 95 && parsedOppElo >= 2500) {
+      perf = Math.max(perf, parsedOppElo);
+    }
+  }
+
+  return Math.round(clamp(perf, 400, 3100));
+}
+
 /**
  * Builds the optional comprehensive game report from an already-analyzed report object.
  * Can also be called lazily on older saved reports that lack `comprehensive`.
@@ -1783,6 +2143,22 @@ export function buildComprehensiveReport(report) {
   const accuracies = report.accuracies || { white: null, black: null };
   const acpl = report.acpl || { white: null, black: null };
   const totalPlies = report.totalPlies ?? Math.max(0, positions.length - 1);
+
+  const estimatedRatings = report.estimatedRatings || {
+    white: estimateGameRating({
+      accuracy: accuracies.white,
+      acpl: acpl.white,
+      oppElo: headers.blackElo || headers.BlackElo,
+      oppAccuracy: accuracies.black
+    }),
+    black: estimateGameRating({
+      accuracy: accuracies.black,
+      acpl: acpl.black,
+      oppElo: headers.whiteElo || headers.WhiteElo,
+      oppAccuracy: accuracies.white
+    }),
+    isEstimate: true
+  };
 
   const phases = analyzeGamePhases(positions);
   const opening = analyzeOpeningPhase(positions, {
@@ -1800,10 +2176,12 @@ export function buildComprehensiveReport(report) {
 
   return {
     schemaVersion: 1,
+    tacticalFilterVersion: TACTICAL_FILTER_VERSION,
+    estimatedRatings,
     summary: {
       players: {
-        white: { name: headers.white || 'White Player', elo: headers.whiteElo || '?', accuracy: accuracies.white, acpl: acpl.white },
-        black: { name: headers.black || 'Black Player', elo: headers.blackElo || '?', accuracy: accuracies.black, acpl: acpl.black }
+        white: { name: headers.white || 'White Player', elo: headers.whiteElo || '?', accuracy: accuracies.white, acpl: acpl.white, estimatedRating: estimatedRatings.white },
+        black: { name: headers.black || 'Black Player', elo: headers.blackElo || '?', accuracy: accuracies.black, acpl: acpl.black, estimatedRating: estimatedRatings.black }
       },
       result: headers.result || '*',
       totalMoves: Math.ceil(totalPlies / 2),

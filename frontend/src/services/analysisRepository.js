@@ -1,3 +1,5 @@
+import { analyzePlayerWeaknesses, computeCanonicalFingerprint } from './playerWeaknessML.js';
+
 const LOCAL_ANALYSES_KEY = 'chess_analysis_v2_records';
 const SESSION_TOKEN_KEY = 'chess_analysis_v2_session';
 const LAST_ANALYSIS_KEY = 'chess_analysis_v2_last_id';
@@ -107,6 +109,70 @@ export function getLastAnalysisId() {
   } catch {
     return null;
   }
+}
+
+export async function checkDuplicateAnalyses(items = []) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { duplicateFingerprints: [], duplicateUrls: [] };
+  }
+  const boundedItems = items.slice(0, 50);
+
+  const localRecords = Object.values(readLocalAnalyses());
+  const localFingerprints = new Set();
+  const localUrls = new Set();
+  for (const rec of localRecords) {
+    const fp = computeCanonicalFingerprint({
+      pgn: rec.sourcePgn || '',
+      positions: rec.report?.positions || null,
+      headers: { ...(rec.headers || {}), ...(rec.report?.headers || {}) }
+    });
+    if (fp) localFingerprints.add(fp);
+    const candidateUrl = rec.report?.headers?.link || rec.headers?.Link || rec.headers?.link || '';
+    if (typeof candidateUrl === 'string' && candidateUrl.startsWith('http')) {
+      localUrls.add(candidateUrl.trim().toLowerCase());
+    }
+  }
+
+  const matchedFingerprints = new Set();
+  const matchedUrls = new Set();
+  for (const item of boundedItems) {
+    if (item?.fingerprint && localFingerprints.has(item.fingerprint)) {
+      matchedFingerprints.add(item.fingerprint);
+    }
+    const u = typeof item?.url === 'string' ? item.url.trim().toLowerCase() : '';
+    if (u && localUrls.has(u)) {
+      matchedUrls.add(u);
+    }
+  }
+
+  try {
+    const token = await ensureSessionToken();
+    const serverRes = await request('/analyses/check-duplicates', {
+      token,
+      method: 'POST',
+      body: JSON.stringify({
+        items: boundedItems.map((it) => ({
+          fingerprint: it.fingerprint || '',
+          url: it.url || ''
+        }))
+      })
+    });
+    for (const fp of serverRes?.duplicateFingerprints || []) matchedFingerprints.add(fp);
+    for (const u of serverRes?.duplicateUrls || []) matchedUrls.add(u);
+  } catch (error) {
+    if (
+      error?.code !== 'backend_unavailable' &&
+      error?.code !== 'database_unavailable' &&
+      error?.code !== 'analysis_not_found'
+    ) {
+      throw error;
+    }
+  }
+
+  return {
+    duplicateFingerprints: [...matchedFingerprints],
+    duplicateUrls: [...matchedUrls]
+  };
 }
 
 export async function listAnalyses() {
@@ -288,5 +354,110 @@ export function saveCoachThread(threadId = 'draft', messages = []) {
     return safeAll[key];
   } catch {
     return Array.isArray(messages) ? messages.slice(-MAX_COACH_MESSAGES) : [];
+  }
+}
+
+function normalizeUsernameParams({ username = '', usernames = [] } = {}) {
+  const cleanUser = typeof username === 'string' ? username.trim() : '';
+  const cleanList = (Array.isArray(usernames) ? usernames : String(usernames || '').split(','))
+    .map((s) => String(s || '').trim())
+    .filter(Boolean)
+    .slice(0, 5);
+  return { username: cleanUser, usernames: cleanList };
+}
+
+export async function analyzeLocalWeaknesses({
+  games = null,
+  username = '',
+  usernames = [],
+  woodpeckerCourse = null
+} = {}) {
+  const params = normalizeUsernameParams({ username, usernames });
+  const sourceGames = Array.isArray(games) ? games : Object.values(readLocalAnalyses());
+
+  try {
+    return await request('/weakness/analyze-local', {
+      method: 'POST',
+      body: JSON.stringify({
+        games: sourceGames.slice(0, 50),
+        username: params.username,
+        usernames: params.usernames
+      })
+    });
+  } catch (error) {
+    if (error?.code !== 'backend_unavailable' && error?.code !== 'database_unavailable') {
+      throw error;
+    }
+    const mlResult = analyzePlayerWeaknesses(sourceGames, {
+      playerContext: { username: params.username, usernames: params.usernames },
+      woodpeckerCourse
+    });
+    return {
+      profile: {
+        schemaVersion: 1,
+        ...mlResult,
+        analyzedGameCount: sourceGames.length,
+        latestAnalysisId: sourceGames[sourceGames.length - 1]?.id || null,
+        updatedAt: new Date().toISOString()
+      },
+      cached: false,
+      localOnly: true
+    };
+  }
+}
+
+export async function fetchWeaknessProfile({
+  refresh = false,
+  username = '',
+  usernames = [],
+  woodpeckerCourse = null
+} = {}) {
+  const params = normalizeUsernameParams({ username, usernames });
+  const query = new URLSearchParams();
+  if (refresh) query.set('refresh', 'true');
+  if (params.username) query.set('username', params.username);
+  if (params.usernames.length) query.set('usernames', params.usernames.join(','));
+  const qs = query.toString();
+
+  try {
+    const token = await ensureSessionToken();
+    return await request(`/weakness/profile${qs ? `?${qs}` : ''}`, { token });
+  } catch (error) {
+    if (error?.code !== 'backend_unavailable' && error?.code !== 'database_unavailable') {
+      throw error;
+    }
+    return analyzeLocalWeaknesses({
+      username: params.username,
+      usernames: params.usernames,
+      woodpeckerCourse
+    });
+  }
+}
+
+export async function recomputeWeaknessProfile({
+  username = '',
+  usernames = [],
+  woodpeckerCourse = null
+} = {}) {
+  const params = normalizeUsernameParams({ username, usernames });
+  try {
+    const token = await ensureSessionToken();
+    return await request('/weakness/recompute', {
+      token,
+      method: 'POST',
+      body: JSON.stringify({
+        username: params.username,
+        usernames: params.usernames
+      })
+    });
+  } catch (error) {
+    if (error?.code !== 'backend_unavailable' && error?.code !== 'database_unavailable') {
+      throw error;
+    }
+    return analyzeLocalWeaknesses({
+      username: params.username,
+      usernames: params.usernames,
+      woodpeckerCourse
+    });
   }
 }

@@ -1,4 +1,4 @@
-import { Sparkles, Cpu, Loader2 } from 'lucide-react';
+import { Sparkles, Cpu, Loader2, ArrowRight } from 'lucide-react';
 import { MoveClassificationIcon } from './ClassificationBadge.jsx';
 export {
   MOVE_COACH_CACHE_KEY,
@@ -18,13 +18,23 @@ export default function AnalysisCoachBanner({
   coachConcept = null,
   coachTakeaway = null,
   coachSource = 'stockfish',
-  coachLoading = false
+  coachLoading = false,
+  bestMoveSan = null,
+  motifs = []
 }) {
   const sourceBadge = coachSource === 'gemini+stockfish'
     ? 'Gemini + Stockfish'
     : currentPosition?.isBook
     ? 'Opening Book'
     : 'Stockfish';
+
+  const showBestChip = Boolean(
+    !frozenLine &&
+    bestMoveSan &&
+    currentPosition?.san &&
+    bestMoveSan !== currentPosition.san &&
+    !currentPosition?.isBook
+  );
 
   return (
     <div
@@ -49,7 +59,7 @@ export default function AnalysisCoachBanner({
         </div>
       ) : (
         <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2 mb-1.5">
+          <div className="flex items-center gap-1.5 mb-1.5 flex-wrap">
             <Sparkles size={14} className="text-[#FBBF24] shrink-0" />
             <span className="font-semibold text-white text-xs tracking-wide">
               {frozenLine
@@ -61,6 +71,20 @@ export default function AnalysisCoachBanner({
             <span className="px-1.5 py-0.5 rounded-md bg-[#131313] border border-[#1A1A1A] text-[10px] font-mono text-[#A3A3A3]">
               {sourceBadge}
             </span>
+            {showBestChip && (
+              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-[#10B981]/15 border border-[#10B981]/30 text-[10px] font-mono text-[#10B981]">
+                <ArrowRight size={10} />
+                <span>Best: {bestMoveSan}</span>
+              </span>
+            )}
+            {Array.isArray(motifs) && motifs.slice(0, 2).map((m) => (
+              <span
+                key={m}
+                className="px-1.5 py-0.5 rounded-md bg-[#131313] border border-[#333333] text-[10px] font-mono text-[#F3DCAE] capitalize"
+              >
+                {String(m).replace(/_/g, ' ')}
+              </span>
+            ))}
             {coachLoading && (
               <Loader2 size={12} className="text-[#FBBF24] animate-spin shrink-0" aria-label="Updating coach commentary" />
             )}

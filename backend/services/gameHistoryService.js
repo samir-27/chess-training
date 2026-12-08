@@ -1,6 +1,14 @@
 import { createHash } from 'node:crypto';
 import { Chess } from 'chess.js';
 import GameHistory from '../models/GameHistory.js';
+import {
+  UpstreamApiError,
+  validateExternalUsername,
+  fetchWithTimeout,
+  MAX_BATCH_IMPORT_LIMIT
+} from './lichessService.js';
+
+export const ALLOWED_CHESSCOM_TIME_CLASSES = new Set(['all', 'rapid', 'blitz', 'bullet', 'daily']);
 
 export function cleanPgnText(rawText) {
   if (!rawText) return '';
@@ -137,32 +145,35 @@ export function parsePgnGame(pgnText, defaultSource = 'paste') {
 /**
  * Fetches all available monthly archive URLs for a Chess.com player
  */
-export async function fetchChessComArchives(username) {
-  if (!username || typeof username !== 'string' || !username.trim()) {
-    throw new Error('Chess.com username is required.');
-  }
-  const cleanUsername = username.trim().toLowerCase();
+export async function fetchChessComArchives(username, { fetchFn = globalThis.fetch } = {}) {
+  const cleanUsername = validateExternalUsername(username, 'Chess.com').toLowerCase();
   const url = `https://api.chess.com/pub/player/${encodeURIComponent(cleanUsername)}/games/archives`;
 
-  const response = await fetch(url, {
-    headers: {
-      'User-Agent': 'ChessWizards/1.0 (contact: support@chesswizards.app)',
-      Accept: 'application/json'
-    }
-  }).catch((err) => {
-    throw new Error(`Failed to connect to Chess.com: ${err.message}`);
-  });
+  const response = await fetchWithTimeout(
+    url,
+    {
+      headers: {
+        'User-Agent': 'ChessWizards/1.0 (contact: support@chesswizards.app)',
+        Accept: 'application/json'
+      }
+    },
+    { fetchFn }
+  );
 
   if (response.status === 404) {
-    throw new Error(`Chess.com user "${username}" was not found.`);
+    throw new UpstreamApiError(`Chess.com user "${cleanUsername}" was not found.`, 404);
+  }
+
+  if (response.status === 403) {
+    throw new UpstreamApiError(`Chess.com user "${cleanUsername}" has a private or restricted profile.`, 403);
   }
 
   if (response.status === 429) {
-    throw new Error('Chess.com API rate limit reached. Please wait a few seconds and try again.');
+    throw new UpstreamApiError('Chess.com API rate limit reached. Please wait a few seconds and try again.', 429);
   }
 
   if (!response.ok) {
-    throw new Error(`Chess.com API responded with status ${response.status}.`);
+    throw new UpstreamApiError(`Chess.com API responded with status ${response.status}.`, 502);
   }
 
   const data = await response.json();
@@ -219,19 +230,24 @@ export async function fetchChessComMonthlyGames(archiveUrl) {
 }
 
 /**
- * Fetches games for a Chess.com player across archives, supporting custom limits and archive selection
+ * Fetches games for a Chess.com player across archives, supporting custom limits, timeClass filter, and archive selection
  */
-export async function fetchChessComRecentGames(username, limit = 20, specificArchive = null) {
-  if (!username || typeof username !== 'string' || !username.trim()) {
-    throw new Error('Chess.com username is required.');
+export async function fetchChessComRecentGames(
+  username,
+  limit = 20,
+  specificArchive = null,
+  { timeClass = 'all', fetchFn = globalThis.fetch } = {}
+) {
+  const safeLimit = Math.min(MAX_BATCH_IMPORT_LIMIT, Math.max(1, parseInt(limit, 10) || 20));
+  const cleanTimeClass = String(timeClass || 'all').trim().toLowerCase();
+  if (!ALLOWED_CHESSCOM_TIME_CLASSES.has(cleanTimeClass)) {
+    throw new UpstreamApiError(`Unsupported Chess.com time control filter "${timeClass}".`, 400);
   }
 
-  const { archives } = await fetchChessComArchives(username.trim());
+  const { username: cleanUser, archives } = await fetchChessComArchives(username, { fetchFn });
   if (archives.length === 0) {
-    return { username: username.trim(), games: [], archives: [] };
+    return { username: cleanUser, games: [], archives: [] };
   }
-
-  const cleanUser = username.trim().toLowerCase();
 
   // Format available archive list with friendly labels (e.g. "October 2026")
   const archiveList = archives.map((url) => {
@@ -251,27 +267,39 @@ export async function fetchChessComRecentGames(username, limit = 20, specificArc
 
   for (const archiveUrl of targetArchives) {
     try {
-      const response = await fetch(archiveUrl, {
-        headers: {
-          'User-Agent': 'ChessWizards/1.0 (contact: support@chesswizards.app)',
-          Accept: 'application/json'
-        }
-      });
+      const response = await fetchWithTimeout(
+        archiveUrl,
+        {
+          headers: {
+            'User-Agent': 'ChessWizards/1.0 (contact: support@chesswizards.app)',
+            Accept: 'application/json'
+          }
+        },
+        { fetchFn }
+      );
+      if (response.status === 429) {
+        throw new UpstreamApiError('Chess.com API rate limit reached. Please wait a few seconds and try again.', 429);
+      }
       if (response.ok) {
         const data = await response.json();
         if (Array.isArray(data.games)) {
           // Newest games in the month first
-          rawGames.push(...[...data.games].reverse());
+          const reversed = [...data.games].reverse();
+          const filtered = cleanTimeClass === 'all'
+            ? reversed
+            : reversed.filter((g) => String(g.time_class || '').toLowerCase() === cleanTimeClass);
+          rawGames.push(...filtered);
         }
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof UpstreamApiError && err.statusCode === 429) throw err;
       // Continue next archive if any fails
     }
 
-    if (!specificArchive && rawGames.length >= limit) break;
+    if (!specificArchive && rawGames.length >= safeLimit) break;
   }
 
-  const selected = specificArchive ? rawGames : rawGames.slice(0, limit);
+  const selected = specificArchive ? rawGames : rawGames.slice(0, safeLimit);
 
   const formatted = selected.map((g, index) => {
     const isWhite = g.white?.username?.toLowerCase() === cleanUser;

@@ -3,6 +3,9 @@ import Analysis from '../models/Analysis.js';
 import Variation from '../models/Variation.js';
 import { generateMoveCommentary } from '../services/commentary.js';
 import { MAX_VARIATIONS, validatePgn, validateReport, validateResumeState, validateVariation } from '../services/validation.js';
+import { computeCanonicalFingerprint } from '../../frontend/src/services/playerWeaknessML.js';
+
+const MAX_DUPLICATE_CHECK_ITEMS = 50;
 
 function serializeAnalysis(analysis) {
   return {
@@ -17,6 +20,60 @@ function serializeAnalysis(analysis) {
     createdAt: analysis.createdAt,
     updatedAt: analysis.updatedAt
   };
+}
+
+export async function checkDuplicateAnalyses(req, res) {
+  const { items } = req.body || {};
+  if (!Array.isArray(items)) {
+    return res.status(400).json({ error: 'Request body must include an items array.' });
+  }
+  if (items.length > MAX_DUPLICATE_CHECK_ITEMS) {
+    return res.status(400).json({ error: `At most ${MAX_DUPLICATE_CHECK_ITEMS} games can be checked at once.` });
+  }
+  if (items.length === 0) {
+    return res.json({ duplicateFingerprints: [], duplicateUrls: [] });
+  }
+
+  const existing = await Analysis.find({ sessionId: req.ownerId })
+    .select('sourcePgn headers report.positions report.headers')
+    .limit(500)
+    .lean();
+
+  const existingFingerprints = new Set();
+  const existingUrls = new Set();
+
+  for (const doc of existing) {
+    const fp = computeCanonicalFingerprint({
+      pgn: doc.sourcePgn || '',
+      positions: doc.report?.positions || null,
+      headers: { ...(doc.headers || {}), ...(doc.report?.headers || {}) }
+    });
+    if (fp) existingFingerprints.add(fp);
+
+    const candidateUrl = doc.report?.headers?.link || doc.headers?.Link || doc.headers?.link || doc.headers?.Site || '';
+    if (typeof candidateUrl === 'string' && candidateUrl.startsWith('http')) {
+      existingUrls.add(candidateUrl.trim().toLowerCase());
+    }
+  }
+
+  const duplicateFingerprints = [];
+  const duplicateUrls = [];
+
+  for (const item of items) {
+    const fp = typeof item?.fingerprint === 'string' && item.fingerprint.trim()
+      ? item.fingerprint.trim()
+      : (typeof item?.pgn === 'string' && item.pgn.trim() ? computeCanonicalFingerprint({ pgn: item.pgn }) : '');
+    const url = typeof item?.url === 'string' ? item.url.trim().toLowerCase() : '';
+
+    if (fp && existingFingerprints.has(fp)) {
+      duplicateFingerprints.push(fp);
+    }
+    if (url && existingUrls.has(url)) {
+      duplicateUrls.push(url);
+    }
+  }
+
+  return res.json({ duplicateFingerprints, duplicateUrls });
 }
 
 export async function createAnalysis(req, res) {

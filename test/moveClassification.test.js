@@ -11,18 +11,153 @@ import {
   calculateMoveAccuracy,
   calculateCentipawnLoss,
   isPieceSafe,
+  isPieceTrapped,
   getUnsafePieces,
+  getAttackingMoves,
+  hasDangerLevels,
+  isMoveCriticalCandidate,
+  considerBrilliantClassification,
+  considerCriticalClassification,
   isBrilliantSacrifice,
   isGreatMove,
   pointLossClassify,
   classifyMove,
   selectCriticalPositionsForDeepening,
-  analyzePgnGame
+  analyzePgnGame,
+  estimateGameRating,
+  buildComprehensiveReport
 } from '../frontend/src/services/gameAnalysisEngine.js';
 import { STOCKFISH_SEARCH, normalizeSearchOptions } from '../frontend/src/services/stockfishEngine.js';
 import { createVariationAtPosition, playVariationMove, getVariationPosition } from '../frontend/src/services/analysisVariation.js';
 
+function makeMoveCandidate({
+  fen,
+  from,
+  to,
+  promotion = null,
+  scoreBefore = 0,
+  scoreAfter = 0,
+  cpLoss = 0,
+  secondScore = -300,
+  mateAfter = null
+}) {
+  const board = new Chess(fen);
+  const playedMove = board.moves({ verbose: true }).find((move) =>
+    move.from === from && move.to === to && (move.promotion || null) === promotion
+  );
+  assert(playedMove, `Expected legal test move ${from}${to}${promotion || ''}`);
+  const currentBoard = new Chess(board.fen());
+  currentBoard.move({
+    from: playedMove.from,
+    to: playedMove.to,
+    ...(playedMove.promotion ? { promotion: playedMove.promotion } : {})
+  });
+  const uci = `${from}${to}${promotion || ''}`;
+  return {
+    previous: {
+      board,
+      evaluation: { whiteCp: scoreBefore, mate: null },
+      bestMove: { uci },
+      secondTopLine: { evaluation: { whiteCp: secondScore, mate: null } },
+      legalMoves: board.moves({ verbose: true })
+    },
+    current: {
+      board: currentBoard,
+      uci,
+      cpLoss,
+      playedMove,
+      evaluation: { whiteCp: scoreAfter, mate: mateAfter },
+      subjectiveEvaluation: mateAfter !== null
+        ? { type: 'mate', value: mateAfter * (playedMove.color === 'w' ? 1 : -1) }
+        : { type: 'centipawn', value: scoreAfter }
+    }
+  };
+}
+
 describe('Chess Move Classification Engine Regression Suite', () => {
+
+  it('Wintrcat-style Brilliant candidates accept a real sacrifice and reject safety, promotion, traps, and counterthreats', () => {
+    const sacrifice = makeMoveCandidate({
+      fen: '4k3/8/1p6/8/8/8/8/R3K3 w - - 0 1',
+      from: 'a1',
+      to: 'a5'
+    });
+    assert.equal(considerBrilliantClassification(sacrifice.previous, sacrifice.current), true);
+
+    const movingToSafety = makeMoveCandidate({
+      fen: '4k3/8/1p6/R7/8/8/8/4K2R w - - 0 1',
+      from: 'a5',
+      to: 'a4'
+    });
+    assert.equal(considerBrilliantClassification(movingToSafety.previous, movingToSafety.current), false);
+
+    const promotion = makeMoveCandidate({
+      fen: '4k3/P7/8/8/8/8/8/4K3 w - - 0 1',
+      from: 'a7',
+      to: 'a8',
+      promotion: 'q'
+    });
+    assert.equal(considerBrilliantClassification(promotion.previous, promotion.current), false);
+
+    const trappedBoard = new Chess('r3k3/8/8/8/8/1P6/2P5/N3K3 w - - 0 1');
+    assert.equal(isPieceTrapped(trappedBoard, { square: 'a1', type: 'n', color: 'w' }), true);
+    const trappedCandidate = makeMoveCandidate({
+      fen: trappedBoard.fen(),
+      from: 'e1',
+      to: 'd1'
+    });
+    assert.equal(considerBrilliantClassification(trappedCandidate.previous, trappedCandidate.current), false);
+
+    const counterthreat = makeMoveCandidate({
+      fen: '7k/8/1p3K2/6Q1/8/8/8/R7 w - - 0 1',
+      from: 'a1',
+      to: 'a5'
+    });
+    const threatenedPiece = { square: 'a5', type: 'r', color: 'w' };
+    const attackers = getAttackingMoves(counterthreat.current.board, threatenedPiece);
+    assert.equal(hasDangerLevels(counterthreat.current.board, threatenedPiece, attackers), true);
+    assert.equal(considerBrilliantClassification(counterthreat.previous, counterthreat.current), false);
+  });
+
+  it('Critical candidates require a 10% expected-points gap and reject mates and free material', () => {
+    const accepted = makeMoveCandidate({
+      fen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+      from: 'e2',
+      to: 'e4',
+      secondScore: -112
+    });
+    assert.equal(isMoveCriticalCandidate(accepted.previous, accepted.current), true);
+    assert.equal(considerCriticalClassification(accepted.previous, accepted.current), true);
+
+    const smallGap = makeMoveCandidate({
+      fen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+      from: 'e2',
+      to: 'e4',
+      secondScore: -100
+    });
+    assert.equal(considerCriticalClassification(smallGap.previous, smallGap.current), false);
+
+    accepted.current.subjectiveEvaluation = { type: 'mate', value: 3 };
+    assert.equal(considerCriticalClassification(accepted.previous, accepted.current), false);
+
+    const freeCapture = makeMoveCandidate({
+      fen: '4k3/8/8/3q4/8/8/8/3RK2R w - - 0 1',
+      from: 'd1',
+      to: 'd5',
+      secondScore: -300
+    });
+    assert.equal(freeCapture.current.playedMove.captured, 'q');
+    assert.equal(considerCriticalClassification(freeCapture.previous, freeCapture.current), false);
+  });
+
+  it('expected points use the calibrated logistic curve and mover perspective', () => {
+    const white = 1 / (1 + Math.exp(-0.00368208 * 100));
+    assert.equal(getExpectedPoints(100, 'w'), white);
+    assert.equal(getExpectedPoints(-100, 'b'), white);
+    assert.equal(getExpectedPoints({ type: 'mate', value: 3 }, 'w'), 1);
+    assert.equal(getExpectedPoints({ type: 'mate', value: 3 }, 'b'), 0);
+    assert.equal(getExpectedPointsLoss(100, -100, 'w') > 0.1, true);
+  });
 
   // 1. White makes an excellent move
   it('Scenario 1: White makes an excellent move (low expected point loss)', () => {
@@ -495,7 +630,7 @@ describe('Chess Move Classification Engine Regression Suite', () => {
   it('Scenario 19: normalizeSearchOptions enforces MultiPV 1-3, depth bounds, and depth/time precedence', () => {
     const defaults = normalizeSearchOptions();
     assert.equal(defaults.depth, STOCKFISH_SEARCH.depth);
-    assert.equal(defaults.multiPv, 3);
+    assert.equal(defaults.multiPv, STOCKFISH_SEARCH.defaultMultiPv);
     assert.equal(defaults.timeLimitMs, null);
     assert.equal(defaults.mode, 'depth');
 
@@ -827,6 +962,37 @@ describe('Chess Move Classification Engine Regression Suite', () => {
       assert.equal(Number.isFinite(pos.winChance), true, `Ply ${pos.ply} must have finite winChance`);
     }
     assert.equal(report.comprehensive.opening.openingAccuracy.white >= 0, true);
+    assert.equal(report.estimatedRatings.isEstimate, true);
+    assert.equal(report.estimatedRatings.white >= 400 && report.estimatedRatings.white <= 3100, true);
+    assert.equal(report.estimatedRatings.black >= 400 && report.estimatedRatings.black <= 3100, true);
+  });
+
+  it('estimateGameRating follows the calibrated accuracy/ACPL curve and Elo anchoring', () => {
+    const low = estimateGameRating({ accuracy: 10, acpl: 500 });
+    const high = estimateGameRating({ accuracy: 100, acpl: 0, oppElo: 2800, oppAccuracy: 92 });
+    const anchored = estimateGameRating({ accuracy: 86, acpl: 25, oppElo: 1850, oppAccuracy: 82 });
+    assert.equal(low >= 400 && low <= 2900, true);
+    assert.equal(high >= 400 && high <= 3100, true);
+    assert.equal(anchored > 1500 && anchored < 2600, true);
+
+    const at65 = estimateGameRating({ accuracy: 65, acpl: 45 });
+    const at78 = estimateGameRating({ accuracy: 78, acpl: 45 });
+    const at90 = estimateGameRating({ accuracy: 90, acpl: 20 });
+    const at95Gm = estimateGameRating({ accuracy: 95, acpl: 8, oppElo: 2700, oppAccuracy: 97 });
+    const at97Gm = estimateGameRating({ accuracy: 97, acpl: 8, oppElo: 2700, oppAccuracy: 95 });
+    assert(at65 < at78 && at78 < at90 && at90 < at95Gm && at95Gm < at97Gm);
+    assert(at78 >= 1500 && at78 <= 1700, `Expected a club-level estimate, got ${at78}`);
+    assert(at95Gm >= 2700 && at95Gm <= 2950, `Expected a high-GM estimate, got ${at95Gm}`);
+    assert(at97Gm >= 2700 && at97Gm <= 2950, `Expected a high-GM estimate, got ${at97Gm}`);
+
+    const lazyComp = buildComprehensiveReport({
+      headers: { white: 'Alice', black: 'Bob', whiteElo: '1500', blackElo: '1550', result: '1-0' },
+      accuracies: { white: 88.2, black: 74.5 },
+      acpl: { white: 22, black: 61 },
+      positions: [{ ply: 0, fen: new Chess().fen(), score: 20 }]
+    });
+    assert.equal(lazyComp.estimatedRatings.isEstimate, true);
+    assert.equal(lazyComp.estimatedRatings.white > lazyComp.estimatedRatings.black, true);
   });
 
 });
