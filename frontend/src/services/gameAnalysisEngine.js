@@ -469,11 +469,16 @@ function boardWithTurn(board, color) {
   const fields = board.fen().split(' ');
   fields[1] = color;
   fields[3] = '-';
-  return new Chess(fields.join(' '));
+  try {
+    return new Chess(fields.join(' '));
+  } catch {
+    return null;
+  }
 }
 
 function legalCapturesOnSquare(board, color, square) {
   const sideToMove = boardWithTurn(board, color);
+  if (!sideToMove) return [];
   return sideToMove.moves({ verbose: true }).filter((move) =>
     move.to === square && move.isCapture()
   );
@@ -496,6 +501,7 @@ export function getAttackingMoves(board, piece, includeDefenders = false) {
   const recaptures = new Map();
   for (const capture of opponentCaptures) {
     const afterCapture = boardWithTurn(board, capture.color);
+    if (!afterCapture) continue;
     afterCapture.move({
       from: capture.from,
       to: capture.to,
@@ -521,6 +527,7 @@ function exchangeGain(board, square, color, depth = 0) {
       ? (PIECE_VALUES[capture.promotion] || 0) - PIECE_VALUES.p
       : 0;
     const next = boardWithTurn(board, color);
+    if (!next) continue;
     next.move({
       from: capture.from,
       to: capture.to,
@@ -586,12 +593,18 @@ export function isPieceTrapped(board, piece) {
   const standingSafe = isPieceSafe(board, piece);
   if (standingSafe) return false;
 
-  const moves = boardWithTurn(board, piece.color).moves({ square: piece.square, verbose: true });
+  const flipped = boardWithTurn(board, piece.color);
+  // If flipping the turn is illegal (e.g. opponent king is in check from this sacrifice),
+  // the piece is delivering check rather than trapped.
+  if (!flipped) return false;
+
+  const moves = flipped.moves({ square: piece.square, verbose: true });
   if (moves.length === 0) return true;
 
   return moves.every((move) => {
     try {
       const escapeBoard = boardWithTurn(board, piece.color);
+      if (!escapeBoard) return false;
       const escapeMove = escapeBoard.move(move);
       if (!escapeMove) return true;
       return !isPieceSafe(escapeBoard, { square: escapeMove.to, type: piece.type, color: piece.color }, escapeMove);
@@ -602,8 +615,11 @@ export function isPieceTrapped(board, piece) {
 }
 
 function hasImmediateMate(board, color) {
-  for (const move of boardWithTurn(board, color).moves({ verbose: true })) {
+  const flipped = boardWithTurn(board, color);
+  if (!flipped) return false;
+  for (const move of flipped.moves({ verbose: true })) {
     const next = boardWithTurn(board, color);
+    if (!next) continue;
     next.move({ from: move.from, to: move.to, ...(move.promotion ? { promotion: move.promotion } : {}) });
     if (next.isCheckmate()) return true;
   }
@@ -614,6 +630,7 @@ export function hasDangerLevels(board, unsafePiece, attackers) {
   const defendingColor = unsafePiece.color;
   return attackers.length > 0 && attackers.every((attacker) => {
     const afterCapture = boardWithTurn(board, attacker.color);
+    if (!afterCapture) return false;
     const capture = afterCapture.moves({ verbose: true }).find((move) =>
       move.from === attacker.from && move.to === unsafePiece.square && move.isCapture()
     );
@@ -720,8 +737,12 @@ function toMoveClassificationContext({
 }) {
   const moverColor = movePlayed.color;
   const moverSign = moverColor === 'w' ? 1 : -1;
-  const lineMate = secondBestLine?.mate ?? null;
-  const lineCp = secondBestLine?.whiteCp ?? secondBestLine?.cp ?? secondBestLine?.evaluation;
+  const lineMate = secondBestLine?.mate ?? secondBestLine?.evaluation?.mate ?? null;
+  const lineCp = secondBestLine?.whiteCp ??
+    secondBestLine?.cp ??
+    secondBestLine?.evaluation?.whiteCp ??
+    secondBestLine?.evaluation?.value ??
+    (typeof secondBestLine?.evaluation === 'number' ? secondBestLine.evaluation : undefined);
   return {
     previous: {
       board: chessBefore,
@@ -1270,26 +1291,32 @@ export function selectCriticalPositionsForDeepening(analyzedPositions, { maxDeep
       priority = Math.max(priority, 90);
     }
 
+    const beforeAbs = Math.abs(Number(pos.scoreBefore ?? 0));
     const isTopChoice = pos.bestMove?.uci === pos.uci;
     const hasTacticalCandidate =
-      isTopChoice &&
-      cpLoss <= 10 &&
+      (isTopChoice || cpLoss <= 15) &&
+      beforeAbs < 500 &&
       (pos.isCapture || pos.givesCheck || (Array.isArray(pos.hangingPieces) && pos.hangingPieces.length > 0));
     if (hasTacticalCandidate) {
       reasons.push('multipv_critical_check');
       priority = Math.max(priority, 65);
     }
 
+    // 2B. Guarantee secondTopLine (prev.lines[1]) on non-book top-move candidates
+    const lines = prev.lines || [];
+    if (Array.isArray(prev.lines) && prev.lines.length === 1 && (isTopChoice || cpLoss <= 5) && beforeAbs < 500) {
+      reasons.push('missing_second_line');
+      priority = Math.max(priority, 65);
+    }
+
     // 3. Major tactical turning point in a non-blowout position
     const winLoss = Number(pos.winLoss ?? 0);
-    const beforeAbs = Math.abs(Number(pos.scoreBefore ?? 0));
     if ((cpLoss >= 120 || winLoss >= 12) && beforeAbs < 600) {
       reasons.push('tactical_turning_point');
       priority = Math.max(priority, 70);
     }
 
     // 4. Close MultiPV tactical gap where a mistake/inaccuracy occurred
-    const lines = prev.lines || [];
     if (lines.length >= 2 && cpLoss >= 50 && beforeAbs < 500) {
       const gap = Math.abs(Number(lines[0].cp ?? 0) - Number(lines[1].cp ?? 0));
       if (gap <= 50) {
@@ -1468,6 +1495,7 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
   const positionCache = new Map();
   const hybridSession = createHybridEvalSession();
   const preview = createAnalysisPreview(pgnText);
+  const needsSecondLine = new Set();
 
   const evaluateFen = (fen, evalOverrides = {}) => {
     if (signal?.aborted) return Promise.reject(new DOMException('Analysis was cancelled.', 'AbortError'));
@@ -1500,6 +1528,7 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
           if (useHybridLichess && !evalOverrides.skipHybrid && !enginePool) {
             uciResult = await queryHybridLichessEval(fen, {
               ply: evalOverrides.ply ?? null,
+              multiPv: evalOpts.multiPv,
               signal,
               session: hybridSession
             });
@@ -1707,6 +1736,9 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
         !maintainedMate;
 
       const secondBestLine = currentEval.lines && currentEval.lines.length > 1 ? currentEval.lines[1] : null;
+      if (!secondBestLine) {
+        needsSecondLine.add(i + 1);
+      }
 
       const result = classifyMove({
         movePlayed: executed,
@@ -1905,6 +1937,9 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
           ...prevPos,
           lines: deepBeforeEval.lines
         };
+        if (deepSecondLine) {
+          needsSecondLine.delete(ply);
+        }
         analyzedPositions[ply] = {
           ...pos,
           score: deepPlayedScore,
@@ -1955,6 +1990,86 @@ export async function analyzePgnGame(pgnText, onProgress = null, {
             }
           });
           await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+      }
+    }
+
+    // Guarantee secondTopLine (before.lines[1]) on remaining non-book top-move candidates
+    // (e.g. when Pass 1 used multiPv: 1, Lichess Cloud Eval / Tablebase returned a single line,
+    // or Pass 2 updated prevPos.lines without re-classifying pos)
+    if (engine && enableAdaptive) {
+      for (let ply = 1; ply < analyzedPositions.length; ply++) {
+        if (signal?.aborted) throw new DOMException('Analysis was cancelled.', 'AbortError');
+        const pos = analyzedPositions[ply];
+        const prevPos = analyzedPositions[ply - 1];
+        if (!pos || !prevPos || pos.isBook || pos.mate === 0 || pos.score === null) continue;
+        const hasSecondLine = Array.isArray(prevPos.lines) && prevPos.lines.length >= 2;
+        if (hasSecondLine && !needsSecondLine.has(ply)) continue;
+        const cpLossVal = Number(pos.cpLossRaw ?? pos.cpLoss ?? 0);
+        const beforeAbs = Math.abs(Number(pos.scoreBefore ?? 0));
+        if (cpLossVal > 15 || beforeAbs >= 500) continue;
+
+        const chessBefore = new Chess(prevPos.fen);
+        const legalMoves = chessBefore.moves({ verbose: true });
+        if (legalMoves.length <= 2) continue;
+
+        let multiEval = null;
+        if (!hasSecondLine) {
+          multiEval = await evaluateFen(prevPos.fen, {
+            depth: searchOpts.depth,
+            multiPv: Math.max(2, searchOpts.multiPv),
+            skipHybrid: true
+          });
+          if (!multiEval?.lines || multiEval.lines.length < 2) continue;
+          analyzedPositions[ply - 1] = {
+            ...prevPos,
+            lines: multiEval.lines
+          };
+        }
+
+        const activeLines = multiEval?.lines || analyzedPositions[ply - 1].lines;
+        const multiSecondLine = activeLines[1];
+        if (!multiSecondLine) continue;
+
+        const movePlayed = legalMoves.find(
+          (m) => `${m.from}${m.to}${m.promotion || ''}` === pos.uci
+        );
+        if (!movePlayed) continue;
+
+        const multiBestScore = multiEval?.whiteCp ?? pos.scoreBefore;
+        const multiBestMove = multiEval?.bestMove || pos.bestMove;
+        const multiMateBest = multiEval ? (multiEval.mate ?? null) : (pos.mateBefore ?? null);
+        const multiCpLoss = calculateCentipawnLoss(
+          multiBestScore,
+          pos.score,
+          pos.isWhite,
+          multiMateBest,
+          pos.mate
+        );
+        const multiClassResult = classifyMove({
+          movePlayed,
+          bestMove: multiBestMove,
+          scoreBest: multiBestScore,
+          scorePlayed: pos.score,
+          mateBest: multiMateBest,
+          matePlayed: pos.mate ?? null,
+          secondBestLine: multiSecondLine,
+          cpLoss: multiCpLoss,
+          isWhite: pos.isWhite,
+          plyIndex: ply,
+          chessBefore
+        });
+
+        needsSecondLine.delete(ply);
+        if (
+          multiClassResult.classification === Classification.BRILLIANT ||
+          multiClassResult.classification === Classification.GREAT
+        ) {
+          analyzedPositions[ply] = {
+            ...pos,
+            classification: multiClassResult.classification,
+            explanation: multiClassResult.explanation
+          };
         }
       }
     }

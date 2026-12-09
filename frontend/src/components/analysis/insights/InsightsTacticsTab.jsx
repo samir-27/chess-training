@@ -227,7 +227,7 @@ export default function InsightsTacticsTab({
               <button
                 key={puzzle.id}
                 type="button"
-                onClick={() => onOpenWoodpeckerPuzzle?.(puzzle.id)}
+                onClick={() => onOpenWoodpeckerPuzzle?.(puzzle.id, puzzle.category)}
                 className="text-left p-3 rounded-[11px] bg-[#131313] border border-[#1A1A1A] hover:border-[#FBBF24]/50 shadow-[0_2px_3px_0_#0000008C_inset,0_1px_0_0_#FFFFFF0B] transition-colors cursor-pointer space-y-1.5"
               >
                 <div className="flex items-center justify-between gap-2">

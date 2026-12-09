@@ -3,7 +3,6 @@
  * Manages courses, user progress, puzzle attempts, Woodpecker cycles, settings, and achievements.
  */
 
-import woodpeckerCourseData from '../data/woodpeckerCourse.json' with { type: 'json' };
 import { soundManager } from './audioService.js';
 
 const STORAGE_PREFIX = 'chess_trainer_v1_';
@@ -86,56 +85,6 @@ class StorageService {
     const currentSettings = this.getSettings();
     soundManager.setSettings(currentSettings.soundEnabled, currentSettings.soundVolume);
 
-    // Initialize Courses with Woodpecker Master Course (700 Puzzles)
-    const courses = this.getJson(KEYS.COURSES, {});
-    if (!courses[woodpeckerCourseData.id] || courses[woodpeckerCourseData.id]?.stats?.totalLessons !== 700) {
-      courses[woodpeckerCourseData.id] = woodpeckerCourseData;
-      this.setJson(KEYS.COURSES, courses);
-    }
-
-    // Start First Woodpecker Cycle by default if no cycles exist
-    const cycles = this.getJson(KEYS.CYCLES, []);
-    const all700Ids = woodpeckerCourseData?.chapters?.[0]?.lessons?.map(l => l.id) || [];
-
-    if (cycles.length === 0 && all700Ids.length > 0) {
-      const defaultCycle = {
-        id: `cycle-1-default`,
-        cycleNumber: 1,
-        courseId: woodpeckerCourseData.id,
-        name: 'Cycle 1',
-        targetDays: 28,
-        targetDaily: Math.ceil(all700Ids.length / 28),
-        puzzleIds: all700Ids,
-        status: 'active',
-        startDate: new Date().toISOString(),
-        completedDate: null,
-        completedPuzzles: {},
-        totalTimeMs: 0
-      };
-      this.setJson(KEYS.CYCLES, [defaultCycle]);
-    } else if (cycles.length > 0 && all700Ids.length === 700) {
-      // Auto-migrate any legacy cycle names or puzzle counts
-      let migrated = false;
-      const updatedCycles = cycles.map(c => {
-        const needsFix = !c.puzzleIds || c.puzzleIds.length !== 700 || c.name !== `Cycle ${c.cycleNumber}`;
-        if (needsFix) {
-          migrated = true;
-          return {
-            ...c,
-            name: `Cycle ${c.cycleNumber}`,
-            puzzleIds: all700Ids,
-            targetDaily: Math.ceil(700 / (c.targetDays || 28)),
-            completedPuzzles: Object.fromEntries(
-              Object.entries(c.completedPuzzles || {}).filter(([pid]) => all700Ids.includes(pid))
-            )
-          };
-        }
-        return c;
-      });
-      if (migrated) {
-        this.setJson(KEYS.CYCLES, updatedCycles);
-      }
-    }
   }
 
   // --- SETTINGS ---
@@ -285,7 +234,7 @@ class StorageService {
   }
 
   createCycle({
-    courseId = woodpeckerCourseData.id,
+    courseId = 'course-woodpecker-method',
     name = '',
     targetDays = 28,
     puzzleIds = null
@@ -297,10 +246,9 @@ class StorageService {
       if (c.status === 'active') c.status = 'paused';
     });
 
-    const allPuzzles = woodpeckerCourseData?.chapters?.[0]?.lessons?.map(l => l.id) || [];
     const cycleNumber = cycles.length + 1;
     const finalDays = Number(targetDays) || 28;
-    const finalPuzzleIds = (Array.isArray(puzzleIds) && puzzleIds.length === 700) ? puzzleIds : allPuzzles;
+    const finalPuzzleIds = Array.isArray(puzzleIds) ? puzzleIds : [];
 
     const newCycle = {
       id: `cycle-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -345,11 +293,11 @@ class StorageService {
       if (c.status === 'active') c.status = 'completed';
     });
 
-    const allPuzzles = woodpeckerCourseData?.chapters?.[0]?.lessons?.map(l => l.id) || [];
+    const allPuzzles = current?.puzzleIds || [];
     const newCycle = {
       id: `cycle-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       cycleNumber: nextCycleNum,
-      courseId: woodpeckerCourseData.id,
+      courseId: current?.courseId || 'course-woodpecker-method',
       name: `Cycle ${nextCycleNum}`,
       targetDays: nextTargetDays,
       targetDaily: Math.ceil(allPuzzles.length / nextTargetDays),
@@ -417,16 +365,12 @@ class StorageService {
   }
 
   startDefaultCycle() {
-    if (woodpeckerCourseData?.chapters?.[0]) {
-      const allPuzzles = woodpeckerCourseData.chapters[0].lessons.map(l => l.id);
-      return this.createCycle({
-        courseId: woodpeckerCourseData.id,
-        name: 'Cycle 1 (700 Puzzles)',
-        targetDays: 28,
-        puzzleIds: allPuzzles
-      });
-    }
-    return null;
+    return this.createCycle({
+      courseId: 'course-woodpecker-method',
+      name: 'Cycle 1',
+      targetDays: 28,
+      puzzleIds: []
+    });
   }
 
   // --- RAW ATTEMPTS ---

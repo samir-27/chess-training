@@ -1,23 +1,24 @@
 # Chess Wizards — Complete Technical Blueprint & Reverse-Engineered Documentation
 
-> **Document Scope & Verification Notice:** This documentation was generated through a direct, read-only inspection of the actual source code, configuration files, Mongoose schemas, Express routes/controllers/middleware, React components/hooks/services, CLI scripts, and Node.js test suites in `D:\projects\chess-training`. Note that `README.md` contains outdated references (e.g., 1,131 puzzles, Lichess Cloud Evaluation) that do not match the current implementation (700 Woodpecker puzzles, strictly local Stockfish WASM/UCI analysis). Every claim below reflects the verified source code.
+> **Document Scope & Verification Notice:** This documentation describes the current source, configuration, backend, frontend, and Node.js tests in `D:\projects\chess-training`. `README.md` may contain outdated implementation details; verify claims against current code.
 
 ---
 
 ## 1. PROJECT OVERVIEW
 
 ### Executive Summary
-**Chess Wizards** is a full-stack, local-first chess tactical training and post-game analysis web application. It combines two core workflows: (1) a **Woodpecker Method Tactical Trainer** built around a fixed 700-puzzle dataset with cycle-over-cycle speed-halving tracking, and (2) a **Local Stockfish Game Analysis Studio** that imports games from Chess.com, raw PGN text, or `.pgn` files, evaluates every move locally in a browser Web Worker using bundled Stockfish WASM/JS, classifies moves (`Brilliant`, `Great`, `Best`, `Excellent`, `Good`, `Book`, `Inaccuracy`, `Mistake`, `Missed Win`, `Blunder`), and optionally generates concise AI move commentary via Google Gemini. Persistence is dual-mode: anonymous or registered users can persist analyses, variations, and game history to **MongoDB**, while the application transparently falls back to browser **`localStorage`** when MongoDB or the backend API is unavailable.
+**Chess Wizards** is a full-stack, local-first chess tactical training and post-game analysis web application. It combines a seven-cycle Woodpecker trainer backed by the 1,130-entry `woodpeckerPuzzles.js` source (invalid positions are skipped), a categorized and lazy-loaded 700-puzzle tactical library, and local Stockfish game analysis. Woodpecker cycle details and puzzle progress persist in browser `localStorage`.
 
 ### Detailed Breakdown
 - **What is this project?** A full-stack JavaScript (ESM) web application (`chess-wizards` v1.0.0) with a React 18 SPA frontend and a Node.js/Express 5 + MongoDB/Mongoose backend.
 - **What problem does it solve?**
-  1. **Tactical Pattern Internalization:** Standard puzzle trainers serve random, disconnected puzzles. Chess Wizards enforces the *Woodpecker Method* (Axel Smith & Hans Tikkanen), requiring users to solve the exact same 700 curated puzzles repeatedly across cycles while halving their target completion window (`28 → 14 → 7 → 4 → 2 → 1` days).
+  1. **Tactical Pattern Internalization:** The *Woodpecker Method* trainer selects Easy, Intermediate, or Hard sets from the original exercise data and tracks seven repetition cycles with target windows (`28 → 14 → 7 → 4 → 2 → 1 → 1` days).
   2. **Private, Zero-API-Cost Engine Review:** Commercial chess platforms gate deep move-by-move game reviews behind subscriptions and send PGNs to remote servers. Chess Wizards executes Stockfish 10 WASM/JS locally inside browser Web Workers, calculating expected-points loss, ACPL, accuracy, opening book detection, and MultiPV lines without transmitting PGNs to external chess engines.
 - **Intended Users:** Chess players (beginner to advanced) practicing tactical pattern recognition via the Woodpecker Method and reviewing their Chess.com or OTB/PGN games.
 - **Application Type:** Full-stack Single-Page Application (SPA) + REST API with local-first (`localStorage` + Web Worker) resilience.
 - **Main Business Logic:**
-  - **Woodpecker Cycle Engine (`frontend/src/services/storageService.js`, `trainingStatsService.js`, `achievementService.js`):** Auto-seeds a 700-puzzle course (`woodpeckerCourse.json`), tracks every puzzle attempt, computes daily streaks and solve times, enforces 700-puzzle completion per cycle, and calculates cycle-to-cycle speed improvements.
+  - **Woodpecker Cycle Engine (`frontend/src/services/woodpeckerProgressService.js`):** Tracks tier/set-specific cycles, completion time, clean-solve accuracy, solved count, and persisted mistake review.
+  - **Categorized Puzzle Library (`frontend/src/services/puzzleService.js`):** Uses a compact metadata index and category-specific dynamic imports for ten tactical categories.
   - **Game Analysis & Move Classification (`frontend/src/services/gameAnalysisEngine.js`, `stockfishEngine.js`, `openingBookService.js`):** Evaluates positions via `StockfishPool`, normalizes all scores and forced mates to White's perspective, computes logistic expected points (`1 / (1 + exp(-0.0035 * cp))`), classifies moves via opening book lookup + tactical sacrifice/gap heuristics + expected-points loss thresholds, and generates move accuracy (`103.16 * exp(-4 * loss) - 3.17`).
   - **Session & Account Continuity (`backend/controllers/authController.js`, `sessionController.js`):** Guests receive an anonymous bearer token; if they later register or log in, `moveSessionDataToAccount()` transfers their anonymous `Analysis`, `Variation`, and `GameHistory` documents to their `User` account.
 
@@ -171,8 +172,10 @@ chess-training/
 │       ├── App.jsx                     # Root component rendering <DashboardLayout />
 │       ├── App.css / index.css         # Tailwind v4 imports, custom dark glassmorphism classes, animations
 │       ├── data/
-│       │   ├── woodpeckerCourse.json   # Pre-generated 700-puzzle Woodpecker course JSON
-│       │   └── woodpeckerPuzzles.js    # Source 700 puzzle dataset array
+│       │   ├── woodpeckerPuzzles.js    # Woodpecker exercises with Easy/Intermediate/Advanced titles
+│       │   ├── Puzzles.js              # Tagged 700-puzzle source used to generate category data
+│       │   ├── puzzleCatalog.js        # Generated lightweight difficulty/category metadata
+│       │   └── puzzleCategories/       # Generated category shards loaded on demand
 │       ├── resources/
 │       │   ├── openings.json           # WintrChess-style piece-placement opening dictionary
 │       │   └── openingsData.js         # Re-export wrapper for openings.json
@@ -218,13 +221,14 @@ chess-training/
 │           ├── stockfishEngine.js              # StockfishEngine & StockfishPool Web Worker wrappers
 │           ├── storageService.js               # Versioned localStorage manager + pub/sub
 │           ├── trainingStatsService.js         # Daily activity map, streaks, overall stats, cycle comparison
-│           └── woodpeckerMigration.js          # Converts woodpeckerPuzzles.js to 700-puzzle Course JSON
+│           └── woodpeckerMigration.js          # Optional source-to-course migration utility
 ├── scripts/
 │   ├── import-pgn.js                   # CLI tool: `npm run import:pgn`
 │   └── migrate-woodpecker.js           # CLI tool: `npm run migrate:woodpecker`
 └── test/
     ├── moveClassification.test.js      # 15 regression tests for evaluation math & move classification
-    └── woodpecker700.test.js           # 3 tests for 700-puzzle dataset & StorageService cycle logic
+    ├── woodpeckerTraining.test.js       # Source tier validation and seven-cycle persistence
+    └── puzzleCategories.test.js         # Category/difficulty data and SAN/UCI move validation
 ```
 
 ---
@@ -237,10 +241,9 @@ chess-training/
   - Provides one-click "Resume Training" targeting the next unsolved puzzle in the active cycle (or first unsolved puzzle in the course).
 
 ### Module 2: Woodpecker Method Tactical Trainer
-- **700-Puzzle Fixed Regimen (`WoodpeckerView.jsx`, `WoodpeckerActiveCard.jsx`, `WoodpeckerCycleHistory.jsx`, `storageService.js`)** — **Fully Implemented**:
-  - Auto-initializes `Cycle 1` with all 700 puzzles from `woodpeckerCourse.json` (28-day target, ~25 puzzles/day).
-  - Enforces solving all 700 puzzles per cycle; tracks solved count, accuracy, total time, average time per puzzle, and speed change % across cycles.
-  - Supports creating new cycles (`WoodpeckerCreateModal.jsx`), starting the next cycle with automatic halving of target days (`Math.max(1, Math.round(curDays / 2))`), switching active cycles, deleting cycles, and reading the method guide (`WoodpeckerGuideModal.jsx`).
+- **Seven-Cycle Woodpecker Training (`WoodpeckerView.jsx`, `woodpeckerProgressService.js`)** — **Implemented**:
+  - Selects Easy, Intermediate, or Hard (Advanced source titles) and set sizes of 25, 50, 100, or the full tier.
+  - Saves cycle timing, accuracy, solved counts, and mistake review locally; invalid FEN/SAN entries are excluded and reported.
 - **Interactive Training Workspace (`TrainingWorkspace.jsx`)** — **Fully Implemented**:
   - Renders `react-chessboard` with both drag-and-drop and click-to-move (with legal move dot indicators).
   - Highlights opponent's pre-move (`lesson.metadata.preMove`), auto-plays opponent responses after 600ms, supports step-by-step solution reveal, square-highlighted hints, board flip (`F`), reset (`R`), and keyboard navigation (`←`, `→`, `Space`).
@@ -439,7 +442,7 @@ flowchart LR
 
 ### 1. Application Startup
 - **Backend (`backend/index.js`):** Loads `.env` from project root and `backend/`, creates Express app via `createApp()`, binds HTTP listener to `HOST:PORT` (`127.0.0.1:3001`), and initiates non-blocking `mongoose.connect()`.
-- **Frontend (`frontend/src/main.jsx` → `App.jsx` → `DashboardLayout.jsx`):** Importing `storageService.js` triggers `storage.ensureInitialized()`, seeding `woodpeckerCourse.json` (700 puzzles) and `Cycle 1` into `localStorage` if absent. `DashboardLayout` mounts `<Routes>` and calls `getCurrentUser()` if a session token exists.
+- **Frontend (`frontend/src/main.jsx` → `App.jsx` → `DashboardLayout.jsx`):** `DashboardLayout` mounts the route shell; Woodpecker, Insights, and Puzzles pages are lazy-loaded. Puzzle category data is requested only after opening a category.
 
 ### 2. Game Analysis Request Lifecycle
 ```mermaid
@@ -610,9 +613,9 @@ Verified from `.env.example`, `backend/index.js`, `backend/app.js`, `backend/ser
 ## 18. TESTING ANALYSIS
 
 - **Test Runner:** Native Node.js test runner (`node --test test/*.test.js`).
-- **Executed Verification (`npm test`):** **19 / 19 tests passed (0 failed, ~1.37s)**:
+- **Executed Verification:** Run `npm test` for current results. Focused tests cover Woodpecker tier parsing/cycle metrics, category and difficulty filtering, move validation, and recommendation matching.
   1. `test/moveClassification.test.js` (**15 tests**): Verifies White/Black perspective symmetry, Blunder detection, Brilliant sacrifice validation vs. false sacrifice rejection, Great defensive move gaps, Missed forced mate (White & Black), stalemate/draw stability, forced single-move classification, promotions/en-passant, Opening Book 100% accuracy, ACPL/accuracy edge cases, and `analyzePgnGame` end-to-end execution (using deterministic depth-2 minimax fallback in Node).
-  2. `test/woodpecker700.test.js` (**3 tests**, plus suite wrapper = 19 total test cases): Verifies `woodpeckerCourse.json` contains 700 puzzles in 1 chapter, exact first/last puzzle IDs (`0000H` and `00Oyf`), and `StorageService` cycle initialization, attempt recording, and cycle-2 day-halving (`28 -> 14`).
+  2. `test/woodpeckerTraining.test.js` and `test/puzzleCategories.test.js`: Verify source data quality, all seven cycle targets, metrics, generated category/difficulty counts, and SAN/UCI matching.
 - **Untested Areas:**
   - **Backend Integration / API Tests:** `backend/package.json` references `node --test tests/*.test.js`, but no `backend/tests/` directory exists. Express routes, controllers, auth, and Mongoose models have no automated integration tests.
   - **Frontend Component / E2E Tests:** No React Testing Library, Vitest, or Playwright tests exist for UI interactions or browser Stockfish WASM worker execution.
@@ -658,4 +661,4 @@ flowchart TD
 12. **Current Project Maturity:** **Functional Beta / Portfolio-Ready Full-Stack App** — core training and local Stockfish analysis work end-to-end with 19 passing domain tests, though backend API tests, a `GameHistory` UI browser, and auto-saving new `/analysis` sessions need completion.
 13. **Major Technical Weaknesses:** `GameAnalysisView.jsx` gates `createAnalysis()` behind `if (analysisId)` (preventing auto-save of brand-new analyses), no frontend UI exists for the implemented `/api/history` library, zero automated backend/UI tests, and an outdated `README.md`.
 14. **Recommended Improvements:** Fix the `createAnalysis()` condition in `GameAnalysisView.jsx`, build a Saved Games Library panel for `/api/history`, add rate limiting to `/api/chesscom/*`, remove unused `react-toastify`, add Supertest/Mongoose integration tests, and update `README.md`.
-15. **What a New Developer Must Understand:** (a) All Stockfish evaluations are normalized to **White's perspective**; (b) The app is intentionally **local-first**—never break `localStorage` fallback when MongoDB is disconnected; (c) Stockfish worker files in `frontend/public/` must stay co-located with their exact filenames for CSP/WASM loading; (d) Never trust `README.md` over `gameAnalysisEngine.js`, `woodpeckerCourse.json`, and `backend/app.js`.
+15. **What a New Developer Must Understand:** (a) All Stockfish evaluations are normalized to **White's perspective**; (b) The app is intentionally **local-first**—never break `localStorage` fallback when MongoDB is disconnected; (c) Stockfish worker files in `frontend/public/` must stay co-located with their exact filenames for CSP/WASM loading; (d) `woodpeckerPuzzles.js` is the Woodpecker exercise source and `Puzzles.js` is the tagged source for generated category shards.

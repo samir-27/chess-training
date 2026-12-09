@@ -69,7 +69,7 @@ function makeMoveCandidate({
       evaluation: { whiteCp: scoreAfter, mate: mateAfter },
       subjectiveEvaluation: mateAfter !== null
         ? { type: 'mate', value: mateAfter * (playedMove.color === 'w' ? 1 : -1) }
-        : { type: 'centipawn', value: scoreAfter }
+        : { type: 'centipawn', value: scoreAfter * (playedMove.color === 'w' ? 1 : -1) }
     }
   };
 }
@@ -993,6 +993,205 @@ describe('Chess Move Classification Engine Regression Suite', () => {
     });
     assert.equal(lazyComp.estimatedRatings.isEstimate, true);
     assert.equal(lazyComp.estimatedRatings.white > lazyComp.estimatedRatings.black, true);
+  });
+
+  it('Scenario 27: True Brilliant (White & Black, including checking sacrifices) vs False Brilliant (pawn, promotion, safety, trapped)', () => {
+    // White True Brilliant: Greek Gift Bxh7+ (checking sacrifice, not trapped despite opponent king in check)
+    const whiteCheckSac = makeMoveCandidate({
+      fen: 'r1bq1rk1/pppn1ppp/4p3/3pP3/1b1P4/2NB1N2/PPP2PPP/R1BQK2R w KQ - 0 8',
+      from: 'd3',
+      to: 'h7',
+      scoreBefore: 220,
+      scoreAfter: 220,
+      secondScore: -80
+    });
+    assert.equal(considerBrilliantClassification(whiteCheckSac.previous, whiteCheckSac.current), true);
+
+    // Black True Brilliant: Rook sacrifice ...Rb4 leaving rook hanging (SEE < 0)
+    const blackRookSac = makeMoveCandidate({
+      fen: '4k3/8/8/8/7r/2P5/8/4K3 b - - 0 1',
+      from: 'h4',
+      to: 'b4',
+      scoreBefore: -200,
+      scoreAfter: -200,
+      secondScore: 120
+    });
+    assert.equal(considerBrilliantClassification(blackRookSac.previous, blackRookSac.current), true);
+
+    // False Brilliant 1: Pawn sacrifice (excluded from getUnsafePieces)
+    const pawnSac = makeMoveCandidate({
+      fen: '4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1',
+      from: 'e4',
+      to: 'd5',
+      scoreBefore: 120,
+      scoreAfter: 120,
+      secondScore: -100
+    });
+    assert.equal(considerBrilliantClassification(pawnSac.previous, pawnSac.current), false);
+
+    // False Brilliant 2: Promotion
+    const promo = makeMoveCandidate({
+      fen: '4k3/P7/8/8/8/8/8/4K3 w - - 0 1',
+      from: 'a7',
+      to: 'a8',
+      promotion: 'q',
+      scoreBefore: 200,
+      scoreAfter: 200,
+      secondScore: -100
+    });
+    assert.equal(considerBrilliantClassification(promo.previous, promo.current), false);
+
+    // False Brilliant 3: Moving unsafe piece to safety
+    const toSafety = makeMoveCandidate({
+      fen: '4k3/8/1p6/R7/8/8/8/4K3 w - - 0 1',
+      from: 'a5',
+      to: 'a4',
+      scoreBefore: 200,
+      scoreAfter: 200,
+      secondScore: -100
+    });
+    assert.equal(considerBrilliantClassification(toSafety.previous, toSafety.current), false);
+
+    // False Brilliant 4: Trapped piece
+    const trapped = makeMoveCandidate({
+      fen: 'r3k3/8/8/8/8/1P6/2P5/N3K3 w - - 0 1',
+      from: 'e1',
+      to: 'd1',
+      scoreBefore: 100,
+      scoreAfter: 100,
+      secondScore: -150
+    });
+    assert.equal(considerBrilliantClassification(trapped.previous, trapped.current), false);
+  });
+
+  it('Scenario 28: True Critical (White & Black only-moves) vs False Critical (free capture, mate > 0, +8.0 blowout, <10% gap)', () => {
+    // White True Critical: quiet only-move where 2nd best drops >= 10% expected points
+    const whiteCritical = makeMoveCandidate({
+      fen: 'r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3',
+      from: 'f1',
+      to: 'b5',
+      scoreBefore: 50,
+      scoreAfter: 50,
+      secondScore: -100
+    });
+    assert.equal(considerCriticalClassification(whiteCritical.previous, whiteCritical.current), true);
+
+    // Black True Critical: quiet only-move where 2nd best drops >= 10% expected points for Black
+    const blackCritical = makeMoveCandidate({
+      fen: 'r1bqkbnr/pppp1ppp/2n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3',
+      from: 'a7',
+      to: 'a6',
+      scoreBefore: -40,
+      scoreAfter: -40,
+      secondScore: 110
+    });
+    assert.equal(considerCriticalClassification(blackCritical.previous, blackCritical.current), true);
+
+    // False Critical 1: Capturing an undefended piece
+    const freeCapture = makeMoveCandidate({
+      fen: '4k3/8/8/3q4/8/8/8/3RK2R w - - 0 1',
+      from: 'd1',
+      to: 'd5',
+      scoreBefore: 400,
+      scoreAfter: 400,
+      secondScore: -200
+    });
+    assert.equal(considerCriticalClassification(freeCapture.previous, freeCapture.current), false);
+
+    // False Critical 2: Forced mate (mate > 0)
+    const forcedMate = makeMoveCandidate({
+      fen: 'r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3',
+      from: 'f1',
+      to: 'b5',
+      scoreBefore: 300,
+      scoreAfter: 10000,
+      mateAfter: 3,
+      secondScore: -100
+    });
+    assert.equal(considerCriticalClassification(forcedMate.previous, forcedMate.current), false);
+
+    // False Critical 3: Already-won position (+8.0 = +800 cp)
+    const alreadyWon = makeMoveCandidate({
+      fen: 'r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3',
+      from: 'f1',
+      to: 'b5',
+      scoreBefore: 800,
+      scoreAfter: 800,
+      secondScore: 200
+    });
+    assert.equal(considerCriticalClassification(alreadyWon.previous, alreadyWon.current), false);
+
+    // False Critical 4: < 10% expected-points gap
+    const smallGap = makeMoveCandidate({
+      fen: 'r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3',
+      from: 'f1',
+      to: 'b5',
+      scoreBefore: 50,
+      scoreAfter: 50,
+      secondScore: 10
+    });
+    assert.equal(considerCriticalClassification(smallGap.previous, smallGap.current), false);
+  });
+
+  it('Scenario 29: analyzePgnGame guarantees secondTopLine on non-book top-move candidates even when Pass 1 runs multiPv=1', async () => {
+    const samplePgn = `[Event "SecondTopLine Guarantee"]
+[White "W"]
+[Black "B"]
+[SetUp "1"]
+[FEN "r2q1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 4 8"]
+
+8. Bg5 h6 1-0`;
+
+    const mockPool = {
+      size: 1,
+      async analyze(fen, _signal, _onInfo, opts = {}) {
+        const chess = new Chess(fen);
+        const legal = chess.moves({ verbose: true });
+        const desiredUci = fen.startsWith('r2q1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w')
+          ? 'c1g5'
+          : (fen.startsWith('r2q1rk1/ppp2ppp/2np1n2/2b1p1B1/2B1P3/2NP1N2/PPP2PPP/R2Q1RK1 b') ? 'h7h6' : null);
+        const firstMove = (desiredUci && legal.find((m) => `${m.from}${m.to}${m.promotion || ''}` === desiredUci)) || legal[0];
+        const firstUci = `${firstMove.from}${firstMove.to}${firstMove.promotion || ''}`;
+        const secondMove = legal.find((m) => `${m.from}${m.to}${m.promotion || ''}` !== firstUci) || legal[0];
+        const secondUci = `${secondMove.from}${secondMove.to}${secondMove.promotion || ''}`;
+        const whiteCp = 40;
+        const secondCp = chess.turn() === 'w' ? -150 : 190;
+        const lines = opts.multiPv >= 2
+          ? [
+              { rank: 1, depth: opts.depth || 12, nodes: 1000, whiteCp, mate: null, pv: [firstUci] },
+              { rank: 2, depth: opts.depth || 12, nodes: 1000, whiteCp: secondCp, mate: null, pv: [secondUci] }
+            ]
+          : [
+              { rank: 1, depth: opts.depth || 12, nodes: 1000, whiteCp, mate: null, pv: [firstUci] }
+            ];
+        return {
+          source: 'stockfish-local',
+          engineVersion: 'Stockfish 19 NNUE (WASM)',
+          depth: opts.depth || 12,
+          nodes: 1000,
+          whiteCp,
+          mate: null,
+          bestMoveUci: firstUci,
+          lines
+        };
+      },
+      close() {}
+    };
+
+    const report = await analyzePgnGame(samplePgn, null, {
+      depth: STOCKFISH_SEARCH.fastDepth,
+      deepDepth: STOCKFISH_SEARCH.depth,
+      multiPv: STOCKFISH_SEARCH.fastMultiPv,
+      adaptiveDeepening: true,
+      maxDeepPositions: 1,
+      enginePool: mockPool
+    });
+
+    // Both ply 1 (Bg5) and ply 2 (h6) are non-book top-move candidates -> both must have before.lines[1] populated!
+    assert.equal(report.positions[0].lines.length >= 2, true, 'Ply 0 (before Bg5) must have secondTopLine');
+    assert.equal(report.positions[1].lines.length >= 2, true, 'Ply 1 (before h6) must have secondTopLine');
+    assert.equal(report.positions[1].classification, Classification.GREAT);
+    assert.equal(report.positions[2].classification, Classification.GREAT);
   });
 
 });

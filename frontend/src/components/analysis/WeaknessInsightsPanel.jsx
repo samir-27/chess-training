@@ -19,7 +19,7 @@ import InsightsTacticsTab from './insights/InsightsTacticsTab.jsx';
 import InsightsConversionTab from './insights/InsightsConversionTab.jsx';
 import InsightsClockTab from './insights/InsightsClockTab.jsx';
 import InsightsOpeningsTab from './insights/InsightsOpeningsTab.jsx';
-import woodpeckerCourse from '../../data/woodpeckerCourse.json';
+import { puzzleCatalog } from '../../data/puzzleCatalog.js';
 
 const INSIGHTS_TABS = [
   { id: 'overview', label: 'Overview' },
@@ -482,8 +482,8 @@ export default function WeaknessInsightsPanel({
     try {
       const { username, usernames } = parseNames(rawNames);
       const res = refresh
-        ? await recomputeWeaknessProfile({ username, usernames, woodpeckerCourse })
-        : await fetchWeaknessProfile({ refresh: false, username, usernames, woodpeckerCourse });
+        ? await recomputeWeaknessProfile({ username, usernames, woodpeckerCourse: puzzleCatalog })
+        : await fetchWeaknessProfile({ refresh: false, username, usernames, woodpeckerCourse: puzzleCatalog });
       setProfile(res?.profile || null);
       setCached(Boolean(res?.cached));
     } catch (err) {

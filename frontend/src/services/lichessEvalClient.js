@@ -283,6 +283,7 @@ function enqueueCloudRequest(task) {
  */
 export async function queryHybridLichessEval(fen, {
   ply = null,
+  multiPv = 1,
   signal,
   session = null,
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -327,9 +328,10 @@ export async function queryHybridLichessEval(fen, {
   }
 
   // 2. Opening / Early Middlegame (plies 1..30) -> Lichess Cloud Eval (sequential, 1 in flight)
+  const requestedMultiPv = Math.max(1, Math.min(3, Math.round(Number(multiPv) || 1)));
   const inOpeningWindow = ply == null || (ply >= 1 && ply <= 30);
   if (inOpeningWindow && pieceCount > 7 && !session?.cloudDisabled) {
-    const cacheKey = `cloud:${fenKey}`;
+    const cacheKey = `cloud:${fenKey}:pv=${requestedMultiPv}`;
     if (evalCache.has(cacheKey)) return evalCache.get(cacheKey);
 
     return enqueueCloudRequest(async () => {
@@ -337,7 +339,7 @@ export async function queryHybridLichessEval(fen, {
       if (session?.cloudDisabled) return null;
 
       try {
-        const url = `${CLOUD_EVAL_URL}?fen=${encodeURIComponent(fen)}&multiPv=1`;
+        const url = `${CLOUD_EVAL_URL}?fen=${encodeURIComponent(fen)}&multiPv=${requestedMultiPv}`;
         const res = await fetchJsonWithTimeout(url, { timeoutMs, signal, fetchFn: activeFetch });
         if (res.status === 404) {
           setBoundedCache(cacheKey, null);

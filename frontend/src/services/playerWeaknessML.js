@@ -9,6 +9,7 @@ import { Chess } from 'chess.js';
 import { estimateGameRating } from './gameAnalysisEngine.js';
 import { analyzeTacticalMotifs, TACTICAL_FILTER_VERSION } from './tacticalMotifService.js';
 import { analyzeGamePhases } from './phaseAnalysisService.js';
+import { getPuzzleCategoryId } from '../data/puzzleTaxonomy.js';
 
 export const FEATURE_NAMES = Object.freeze([
   'openingCpLossMean',
@@ -1033,10 +1034,10 @@ export function computeOlsTrend(values, { higherIsBetter = true, threshold = 0.5
 }
 
 /**
- * Maps detected weaknesses & missed motifs to real puzzles in woodpeckerCourse.json.
+ * Maps detected weaknesses and missed motifs to tagged tactical puzzles.
  */
 export function recommendWoodpeckerPuzzles(weaknessInput, courseData, { limit = 12, targetRating = null } = {}) {
-  const lessons = courseData?.chapters?.[0]?.lessons;
+  const lessons = Array.isArray(courseData) ? courseData : courseData?.chapters?.[0]?.lessons;
   if (!Array.isArray(lessons) || lessons.length === 0) {
     return { themes: [], ratingBand: null, puzzles: [], provenance: 'heuristic-mapping' };
   }
@@ -1062,11 +1063,12 @@ export function recommendWoodpeckerPuzzles(weaknessInput, courseData, { limit = 
 
   const scored = [];
   for (const lesson of lessons) {
-    const rawThemes = lesson?.metadata?.themes;
+    const metadata = lesson?.metadata || lesson;
+    const rawThemes = metadata?.themes;
     const lessonThemes = Array.isArray(rawThemes)
       ? rawThemes
       : String(rawThemes || '').split(/\s+/).filter(Boolean);
-    const rating = Number(lesson?.metadata?.rating);
+    const rating = Number(metadata?.rating);
 
     let overlap = 0;
     for (const t of lessonThemes) {
@@ -1083,6 +1085,7 @@ export function recommendWoodpeckerPuzzles(weaknessInput, courseData, { limit = 
       title: lesson.title,
       rating: Number.isFinite(rating) ? rating : null,
       themes: lessonThemes,
+      category: getPuzzleCategoryId({ themes: lessonThemes.join(' '), description: lesson.description }),
       score
     });
   }
@@ -1092,11 +1095,12 @@ export function recommendWoodpeckerPuzzles(weaknessInput, courseData, { limit = 
   return {
     themes: [...targetThemes],
     ratingBand: { min: minRating, max: maxRating, target: ratingCenter },
-    puzzles: scored.slice(0, Math.max(1, limit)).map(({ id, title, rating, themes }) => ({
+    puzzles: scored.slice(0, Math.max(1, limit)).map(({ id, title, rating, themes, category }) => ({
       id,
       title,
       rating,
-      themes
+      themes,
+      category
     })),
     provenance: 'heuristic-mapping'
   };

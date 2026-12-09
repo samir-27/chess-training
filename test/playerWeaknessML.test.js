@@ -1,6 +1,5 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import http from 'node:http';
 import express from 'express';
 import { Chess } from 'chess.js';
@@ -23,10 +22,10 @@ import {
   recommendWoodpeckerPuzzles,
   analyzePlayerWeaknesses
 } from '../frontend/src/services/playerWeaknessML.js';
+import { puzzleCatalog } from '../frontend/src/data/puzzleCatalog.js';
+import { getPuzzleCategory } from '../frontend/src/services/puzzleService.js';
 
-const woodpeckerCourse = JSON.parse(
-  fs.readFileSync(new URL('../frontend/src/data/woodpeckerCourse.json', import.meta.url), 'utf8')
-);
+const woodpeckerCourse = puzzleCatalog;
 
 function buildSyntheticGame({
   id = 'g-1',
@@ -342,13 +341,13 @@ describe('Phase 3D Increment 1: Personalized Player Weakness ML', () => {
     assert.equal(analysis.sampleStats.skippedAmbiguousGames, 1);
   });
 
-  it('maps detected weaknesses and motifs to real woodpeckerCourse.json puzzles', () => {
+  it('maps detected weaknesses to valid categorized puzzle IDs', () => {
     const recs = recommendWoodpeckerPuzzles(
       {
         topMotifs: [{ motif: 'fork', count: 5 }, { motif: 'pin', count: 3 }],
         recommendedThemes: ['endgame']
       },
-      woodpeckerCourse,
+      puzzleCatalog,
       { limit: 8, targetRating: 1350 }
     );
 
@@ -357,10 +356,12 @@ describe('Phase 3D Increment 1: Personalized Player Weakness ML', () => {
     assert.ok(recs.themes.includes('fork'));
     assert.ok(recs.themes.includes('pin'));
     assert.ok(recs.puzzles.every((p) => typeof p.id === 'string' && Array.isArray(p.themes)));
+    assert.ok(recs.puzzles.every((p) => getPuzzleCategory(p.category)));
     assert.ok(
       recs.puzzles.some((p) => p.themes.includes('fork') || p.themes.includes('pin')),
-      'Recommended puzzles must match real woodpeckerCourse.json themes'
+      'Recommendations must match tagged puzzle themes'
     );
+    assert.ok(recs.puzzles.every((p) => puzzleCatalog.some((entry) => entry.id === p.id)));
   });
 });
 

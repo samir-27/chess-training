@@ -1,10 +1,8 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import Analysis from '../models/Analysis.js';
 import PlayerProfile from '../models/PlayerProfile.js';
 import { analyzePlayerWeaknesses } from '../../frontend/src/services/playerWeaknessML.js';
 import { buildComprehensiveReport } from '../../frontend/src/services/gameAnalysisEngine.js';
+import { puzzleCatalog } from '../../frontend/src/data/puzzleCatalog.js';
 
 const MAX_ANALYZED_GAMES_FETCH = 80;
 const MAX_LOCAL_GAMES_PAYLOAD = 50;
@@ -12,18 +10,8 @@ const MAX_LOCAL_POSITIONS_PER_GAME = 300;
 const MAX_USERNAMES = 5;
 export const CURRENT_PROFILE_SCHEMA_VERSION = 7;
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const WOODPECKER_PATH = path.resolve(__dirname, '../../frontend/src/data/woodpeckerCourse.json');
-
-let cachedWoodpeckerCourse = null;
 function getWoodpeckerCourse() {
-  if (cachedWoodpeckerCourse) return cachedWoodpeckerCourse;
-  try {
-    cachedWoodpeckerCourse = JSON.parse(fs.readFileSync(WOODPECKER_PATH, 'utf8'));
-  } catch {
-    cachedWoodpeckerCourse = null;
-  }
-  return cachedWoodpeckerCourse;
+  return puzzleCatalog;
 }
 
 function parseUsernameInputs({ username, usernames } = {}) {

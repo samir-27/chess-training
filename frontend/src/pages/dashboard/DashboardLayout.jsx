@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { lazy, Suspense, useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Routes,
   Route,
@@ -19,15 +19,21 @@ import { NAV_ITEMS, TAB_PATHS } from './navigationConstants.js';
 
 // Pages
 import HomePage from '../home/HomePage.jsx';
-import WoodpeckerPage from '../woodpecker/WoodpeckerPage.jsx';
 import GameAnalysisPage from '../gameanalysis/GameAnalysisPage.jsx';
 import SettingPage from '../setting/SettingPage.jsx';
 import AboutPage from '../about/AboutPage.jsx';
-import WeaknessInsightsPanel from '../../components/analysis/WeaknessInsightsPanel.jsx';
+const WoodpeckerPage = lazy(() => import('../woodpecker/WoodpeckerPage.jsx'));
+const PuzzlesPage = lazy(() => import('../puzzles/PuzzlesPage.jsx'));
+const WeaknessInsightsPanel = lazy(() => import('../../components/analysis/WeaknessInsightsPanel.jsx'));
+
+function RouteLoading() {
+  return <div className="rounded-xl border border-[#333333] bg-[#242424] p-5 text-sm text-[#D4D4D4]" role="status">Loading…</div>;
+}
 
 function getActiveTab(pathname) {
   if (pathname === '/' || pathname === '/dashboard' || pathname === '/home') return 'home';
   if (pathname.startsWith('/woodpecker') || pathname.startsWith('/training')) return 'woodpecker';
+  if (pathname.startsWith('/puzzles')) return 'puzzles';
   if (pathname.startsWith('/insights') || pathname.startsWith('/weaknesses')) return 'insights';
   if (pathname.startsWith('/analysis') || pathname.startsWith('/gameanalysis') || pathname.startsWith('/history')) return 'gameanalysis';
   if (pathname.startsWith('/about')) return 'about_app';
@@ -82,18 +88,6 @@ export default function DashboardLayout() {
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [stats, setStats] = useState(() => getOverallStats());
 
-  const [trainingContext, setTrainingContext] = useState(() => {
-    const course = storage.getCourseById('course-woodpecker-method');
-    return course && course.chapters[0]?.lessons[0]
-      ? {
-          course,
-          chapter: course.chapters[0],
-          lesson: course.chapters[0].lessons[0],
-          cycleId: null
-        }
-      : null;
-  });
-
   const [lastAnalysisId, setLastAnalysisId] = useState(() => getLastAnalysisId());
   const [sidebarExpanded, setSidebarExpanded] = useState(false);
   const [user, setUser] = useState(null);
@@ -131,101 +125,10 @@ export default function DashboardLayout() {
     navigate(TAB_PATHS[tab] || '/');
   }, [navigate]);
 
-  // Launch training workspace with specific course/chapter/lesson
-  const handleStartTraining = useCallback(({ course, chapter, lesson, cycleId = null }) => {
-    setTrainingContext({
-      course,
-      chapter,
-      lesson,
-      cycleId
-    });
-    navigate('/training');
+  const handleStartTraining = useCallback(({ lesson } = {}) => {
+    const query = lesson?.id ? `?exerciseId=${encodeURIComponent(lesson.id)}` : '';
+    navigate(`/woodpecker${query}`);
   }, [navigate]);
-
-  // Stepper: navigate to next lesson in chapter or cycle
-  const handleNextLesson = useCallback(() => {
-    if (!trainingContext) return;
-    const { course, chapter, lesson, cycleId } = trainingContext;
-
-    if (cycleId) {
-      const cycle = storage.getAllCycles().find((c) => c.id === cycleId);
-      if (cycle && cycle.puzzleIds) {
-        const curIdx = cycle.puzzleIds.findIndex((id) => String(id) === String(lesson.id));
-        if (curIdx >= 0 && curIdx < cycle.puzzleIds.length - 1) {
-          const nextId = cycle.puzzleIds[curIdx + 1];
-          for (const ch of course.chapters) {
-            const nextL = ch.lessons.find((l) => String(l.id) === String(nextId));
-            if (nextL) {
-              setTrainingContext({ course, chapter: ch, lesson: nextL, cycleId });
-              return;
-            }
-          }
-        } else if (curIdx >= cycle.puzzleIds.length - 1) {
-          // Completed the final puzzle in the cycle (Puzzle 700)! Return to Woodpecker dashboard
-          navigate('/woodpecker');
-          return;
-        }
-      }
-    }
-
-    const curIdx = chapter.lessons.findIndex((l) => l.id === lesson.id);
-    if (curIdx >= 0 && curIdx < chapter.lessons.length - 1) {
-      setTrainingContext({
-        course,
-        chapter,
-        lesson: chapter.lessons[curIdx + 1],
-        cycleId
-      });
-      return;
-    }
-
-    const chIdx = course.chapters.findIndex((c) => c.id === chapter.id);
-    if (chIdx >= 0 && chIdx < course.chapters.length - 1) {
-      const nextCh = course.chapters[chIdx + 1];
-      if (nextCh.lessons[0]) {
-        setTrainingContext({
-          course,
-          chapter: nextCh,
-          lesson: nextCh.lessons[0],
-          cycleId
-        });
-      }
-    }
-  }, [trainingContext, navigate]);
-
-  // Stepper: navigate to previous lesson
-  const handlePrevLesson = useCallback(() => {
-    if (!trainingContext) return;
-    const { course, chapter, lesson, cycleId } = trainingContext;
-
-    const curIdx = chapter.lessons.findIndex((l) => l.id === lesson.id);
-    if (curIdx > 0) {
-      setTrainingContext({
-        course,
-        chapter,
-        lesson: chapter.lessons[curIdx - 1],
-        cycleId
-      });
-      return;
-    }
-
-    const chIdx = course.chapters.findIndex((c) => c.id === chapter.id);
-    if (chIdx > 0) {
-      const prevCh = course.chapters[chIdx - 1];
-      const lastLesson = prevCh.lessons[prevCh.lessons.length - 1];
-      if (lastLesson) {
-        setTrainingContext({
-          course,
-          chapter: prevCh,
-          lesson: lastLesson,
-          cycleId
-        });
-      }
-    }
-  }, [trainingContext]);
-
-  const hasNext = Boolean(trainingContext);
-  const hasPrev = Boolean(trainingContext);
 
   const handleLogout = async () => {
     setIsLoggingOut(true);
@@ -301,29 +204,12 @@ export default function DashboardLayout() {
 
             <Route
               path="/woodpecker"
-              element={
-                <WoodpeckerPage
-                  isTraining={false}
-                  onStartTraining={handleStartTraining}
-                />
-              }
+              element={<Suspense fallback={<RouteLoading />}><WoodpeckerPage /></Suspense>}
             />
 
-            <Route
-              path="/training"
-              element={
-                <WoodpeckerPage
-                  isTraining={true}
-                  trainingContext={trainingContext}
-                  onStartTraining={handleStartTraining}
-                  onBack={() => navigate('/woodpecker')}
-                  onNext={handleNextLesson}
-                  onPrev={handlePrevLesson}
-                  hasNext={hasNext}
-                  hasPrev={hasPrev}
-                />
-              }
-            />
+            <Route path="/training" element={<Navigate to="/woodpecker" replace />} />
+            <Route path="/puzzles" element={<Suspense fallback={<RouteLoading />}><PuzzlesPage /></Suspense>} />
+            <Route path="/puzzles/:category" element={<Suspense fallback={<RouteLoading />}><PuzzlesPage /></Suspense>} />
 
             <Route
               path="/analysis"
@@ -359,20 +245,19 @@ export default function DashboardLayout() {
             <Route
               path="/insights"
               element={
-                <WeaknessInsightsPanel
-                  savedChessComUsername={user?.chessComUsername || ''}
-                  onNavigateAnalysis={() => navigate('/analysis')}
-                  onOpenWoodpeckerPuzzle={(puzzleId) => {
-                    const course = storage.getCourseById('course-woodpecker-method');
-                    const chapter = course?.chapters?.[0];
-                    const lesson = chapter?.lessons?.find((l) => l.id === puzzleId) || chapter?.lessons?.[0];
-                    if (course && chapter && lesson) {
-                      handleStartTraining({ course, chapter, lesson, cycleId: null });
-                    } else {
-                      navigate('/woodpecker');
-                    }
-                  }}
-                />
+                <Suspense fallback={<RouteLoading />}>
+                  <WeaknessInsightsPanel
+                    savedChessComUsername={user?.chessComUsername || ''}
+                    onNavigateAnalysis={() => navigate('/analysis')}
+                    onOpenWoodpeckerPuzzle={(puzzleId, categoryId) => {
+                      if (categoryId && puzzleId) {
+                        navigate(`/puzzles/${categoryId}?puzzleId=${encodeURIComponent(puzzleId)}`);
+                      } else {
+                        navigate('/puzzles');
+                      }
+                    }}
+                  />
+                </Suspense>
               }
             />
 
